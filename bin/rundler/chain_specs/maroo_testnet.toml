@@ -13,3 +13,4 @@ chain_history_size = 2
 
 eip7702_enabled = true
 eip7623_enabled = false
+maroo_pcl_enabled = true

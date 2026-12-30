@@ -18,7 +18,7 @@ use alloy_sol_types::{SolStruct, SolValue, eip712_domain, sol};
 use rundler_contracts::v0_7::{PackedUserOperation, PackedUserOperationNoSig};
 use rundler_utils::random::{random_bytes, random_bytes_array};
 
-use super::{UserOperation as UserOperationTrait, UserOperationId, UserOperationVariant};
+use super::{MarooGas, UserOperation as UserOperationTrait, UserOperationId, UserOperationVariant};
 use crate::{
     Entity, EntryPointVersion, aggregator::AggregatorCosts, authorization::Eip7702Auth,
     chain::ChainSpec,
@@ -43,8 +43,10 @@ const ABI_ENCODED_USER_OPERATION_FIXED_LEN: usize = 416;
 
 // keccak("PaymasterSignature")[:8]
 const PAYMASTER_SIG_MAGIC: [u8; 8] = [0x22, 0xe3, 0x25, 0xa2, 0x97, 0x43, 0x96, 0x56];
-// Minimum length of paymaster data that can contain a paymaster signature
-const MIN_PAYMASTER_DATA_WITH_SUFFIX_LEN: usize = 62;
+// Address and the two uint128 gas limits precede the paymaster data.
+const PAYMASTER_HEADER_LEN: usize = 20 + 16 + 16;
+const MIN_PAYMASTER_DATA_WITH_SUFFIX_LEN: usize =
+    PAYMASTER_HEADER_LEN + 2 + PAYMASTER_SIG_MAGIC.len();
 /// EIP-7702 factory marker
 pub const EIP7702_FACTORY_MARKER: Address = address!("7702000000000000000000000000000000000000");
 /// EIP-7702 initCode marker
@@ -114,6 +116,8 @@ pub struct UserOperation {
     entry_point: Address,
     /// Chain id
     chain_id: u64,
+    /// Chain-specific gas rules, like the cached calldata costs.
+    maroo_pcl: bool,
     /// The hash of the user operation
     hash: B256,
     /// The packed user operation
@@ -231,14 +235,14 @@ impl UserOperationTrait for UserOperation {
     }
 
     fn max_gas_cost(&self) -> U256 {
-        U256::from(
-            self.max_fee_per_gas
-                * (self.pre_verification_gas
-                    + self.call_gas_limit
-                    + self.verification_gas_limit
-                    + self.paymaster_verification_gas_limit
-                    + self.paymaster_post_op_gas_limit),
-        )
+        let overhead = self.maroo_prefund_overhead().unwrap_or_default();
+        let required_gas = U256::from(self.pre_verification_gas)
+            + U256::from(self.call_gas_limit)
+            + U256::from(overhead)
+            + U256::from(self.verification_gas_limit)
+            + U256::from(self.paymaster_verification_gas_limit)
+            + U256::from(self.paymaster_post_op_gas_limit);
+        required_gas * U256::from(self.max_fee_per_gas)
     }
 
     fn entities(&self) -> Vec<Entity> {
@@ -260,6 +264,7 @@ impl UserOperationTrait for UserOperation {
             + self.signature.len()
             + self.factory_data.len()
             + self.paymaster_data.len()
+            + self.paymaster_signature.as_ref().map_or(0, |sig| sig.len())
     }
 
     fn max_fee_per_gas(&self) -> u128 {
@@ -309,6 +314,13 @@ impl UserOperationTrait for UserOperation {
     }
 
     fn required_pre_execution_buffer(&self) -> u128 {
+        if let Some(gas) = self.maroo_gas() {
+            // bundle_gas_limit_without_pvg adds the postOp limit separately.
+            return gas
+                .execution_buffer(self.paymaster_post_op_gas_limit)
+                .saturating_sub(self.paymaster_post_op_gas_limit);
+        }
+
         // See EntryPoint::innerHandleOp
         //
         // Overhead prior to execution of the user operation is required to be
@@ -395,6 +407,31 @@ impl UserOperationTrait for UserOperation {
 }
 
 impl UserOperation {
+    /// Fixed B-1 gas for verification estimates. Empty calls still use Maroo
+    /// paymaster rules, so they return `Some(0)`. Standard chains return `None`.
+    pub fn maroo_prefund_overhead(&self) -> Option<u128> {
+        self.maroo_gas().map(|gas| gas.prefund_overhead())
+    }
+
+    /// Whether changing the account signature can affect required prefund.
+    pub fn prefund_depends_on_signature(&self) -> bool {
+        self.maroo_pcl && self.packed.callData.starts_with(&[0x8d, 0xd7, 0x71, 0x2f])
+    }
+
+    fn maroo_gas(&self) -> Option<MarooGas> {
+        if !self.maroo_pcl {
+            return None;
+        }
+        // executeUserOp(PackedUserOperation,bytes32): selector, tuple offset,
+        // userOpHash, then 416 fixed bytes and the four padded dynamic fields.
+        let len = if self.prefund_depends_on_signature() {
+            4 + 32 + 32 + self.abi_encoded_size()
+        } else {
+            self.packed.callData.len()
+        };
+        Some(MarooGas::new(self.call_gas_limit, len))
+    }
+
     /// Packs the user operation to its offchain representation
     pub fn pack(self) -> PackedUserOperation {
         self.packed
@@ -432,6 +469,11 @@ impl UserOperation {
     /// Get the paymaster data
     pub fn paymaster_data(&self) -> &Bytes {
         &self.paymaster_data
+    }
+
+    /// Separate v0.9 signature, before encoding in paymasterAndData.
+    pub fn paymaster_signature(&self) -> Option<&Bytes> {
+        self.paymaster_signature.as_ref()
     }
 
     /// Get the factory data
@@ -571,10 +613,29 @@ pub struct UserOperationOptionalGas {
 }
 
 impl UserOperationOptionalGas {
+    // Filler bytes must retain the v0.9 suffix or packing drops the separate
+    // paymaster signature, changing executeUserOp length and calldata gas.
+    fn fill_paymaster_data(&self, mut data: Vec<u8>) -> Bytes {
+        if let Some(signature) = &self.paymaster_signature {
+            // Validate the original data before replacing its bytes with filler.
+            validate_paymaster_signature(
+                self.entry_point_version,
+                self.paymaster,
+                &self.paymaster_data,
+                signature,
+            )
+            .expect("invalid paymaster signature input");
+            let offset = data.len() - PAYMASTER_SIG_MAGIC.len();
+            data[offset..].copy_from_slice(&PAYMASTER_SIG_MAGIC);
+        }
+        data.into()
+    }
+
     /// Fill in the optional and dummy fields of the user operation with values
     /// that will cause the maximum possible calldata gas cost.
     ///
-    /// PANICS: if the aggregator on the user operation is not found in chain spec. Check this before calling this function.
+    /// # Panics
+    /// Panics for an unknown aggregator or an invalid separate paymaster signature.
     pub fn max_fill(&self, chain_spec: &ChainSpec) -> UserOperation {
         let max_4 = u32::MAX as u128;
         let max_8 = u64::MAX as u128;
@@ -600,7 +661,7 @@ impl UserOperationOptionalGas {
                 self.paymaster.unwrap(),
                 max_4,
                 max_4,
-                vec![255_u8; self.paymaster_data.len()].into(),
+                self.fill_paymaster_data(vec![255_u8; self.paymaster_data.len()]),
             );
         }
 
@@ -617,7 +678,7 @@ impl UserOperationOptionalGas {
             builder = builder.aggregator(aggregator);
         }
         if let Some(paymaster_signature) = &self.paymaster_signature {
-            builder = builder.paymaster_signature(paymaster_signature.clone());
+            builder = builder.paymaster_signature(vec![0xff; paymaster_signature.len()].into());
         }
 
         let uo = builder.build();
@@ -639,7 +700,8 @@ impl UserOperationOptionalGas {
     /// Note that this will slightly overestimate the calldata gas needed as it uses
     /// the worst case scenario for the unknown gas values and paymaster_and_data.
     ///
-    /// PANICS: if the aggregator on the user operation is not found in chain spec. Check this before calling this function.
+    /// # Panics
+    /// Panics for an unknown aggregator or an invalid separate paymaster signature.
     pub fn random_fill(&self, chain_spec: &ChainSpec) -> UserOperation {
         let mut builder = UserOperationBuilder::new(
             chain_spec,
@@ -662,7 +724,7 @@ impl UserOperationOptionalGas {
                 self.paymaster.unwrap(),
                 u128::from_le_bytes(random_bytes_array::<16, 4>()),
                 u128::from_le_bytes(random_bytes_array::<16, 4>()),
-                random_bytes(self.paymaster_data.len()),
+                self.fill_paymaster_data(random_bytes(self.paymaster_data.len()).into()),
             )
         }
         if self.factory.is_some() {
@@ -676,7 +738,7 @@ impl UserOperationOptionalGas {
             builder = builder.aggregator(aggregator);
         }
         if let Some(paymaster_signature) = &self.paymaster_signature {
-            builder = builder.paymaster_signature(paymaster_signature.clone());
+            builder = builder.paymaster_signature(random_bytes(paymaster_signature.len()));
         }
 
         let uo = builder.build();
@@ -739,6 +801,9 @@ impl UserOperationOptionalGas {
                 self.paymaster_data,
             );
         }
+        if let Some(signature) = self.paymaster_signature {
+            builder = builder.paymaster_signature(signature);
+        }
         if let Some(contract) = self.eip7702_auth_address {
             builder = builder.authorization_tuple(Eip7702Auth::new_dummy(chain_spec.id, contract));
         }
@@ -751,10 +816,14 @@ impl UserOperationOptionalGas {
             + super::byte_array_abi_len(&self.call_data)
             + super::byte_array_abi_len(&self.signature);
         if self.factory.is_some() {
-            base += super::byte_array_abi_len(&self.factory_data) + 32; // account for factory address
+            base += (20 + self.factory_data.len()).next_multiple_of(32);
         }
         if self.paymaster.is_some() {
-            base += super::byte_array_abi_len(&self.paymaster_data) + 64; // account for paymaster address and gas limits
+            let extra = self
+                .paymaster_signature
+                .as_ref()
+                .map_or(0, |sig| sig.len() + 2);
+            base += (PAYMASTER_HEADER_LEN + self.paymaster_data.len() + extra).next_multiple_of(32);
         }
 
         base
@@ -794,6 +863,8 @@ pub struct UserOperationBuilder<'a> {
     paymaster_post_op_gas_limit: u128,
     paymaster_data: Bytes,
     packed_uo: Option<PackedUserOperation>,
+    // Keep the packed input for the separate-signature check even when it needs repacking.
+    needs_repack: bool,
 
     /// eip 7702 authorization tuple
     authorization_tuple: Option<Eip7702Auth>,
@@ -842,6 +913,7 @@ impl<'a> UserOperationBuilder<'a> {
             paymaster_post_op_gas_limit: 0,
             paymaster_data: Bytes::new(),
             packed_uo: None,
+            needs_repack: false,
             authorization_tuple: None,
             aggregator: None,
             paymaster_signature: None,
@@ -875,8 +947,6 @@ impl<'a> UserOperationBuilder<'a> {
             builder = builder.authorization_tuple(auth);
         }
 
-        builder = builder.packed(puo.clone());
-
         if !puo.initCode.is_empty() {
             let factory = Address::from_slice(&puo.initCode[..20]);
             let factory_data = Bytes::from_iter(&puo.initCode[20..]);
@@ -899,7 +969,7 @@ impl<'a> UserOperationBuilder<'a> {
             );
         }
 
-        Ok(builder)
+        Ok(builder.packed(puo))
     }
 
     /// Creates a builder from an existing UO
@@ -925,6 +995,7 @@ impl<'a> UserOperationBuilder<'a> {
             paymaster_post_op_gas_limit: uo.paymaster_post_op_gas_limit,
             paymaster_data: uo.paymaster_data,
             packed_uo: None,
+            needs_repack: false,
             authorization_tuple: uo.authorization_tuple,
             aggregator: uo.aggregator,
             paymaster_signature: uo.paymaster_signature,
@@ -935,10 +1006,15 @@ impl<'a> UserOperationBuilder<'a> {
     pub fn factory(mut self, factory: Address, factory_data: Bytes) -> Self {
         self.factory = Some(factory);
         self.factory_data = factory_data;
+        self.needs_repack = true;
         self
     }
 
-    /// Sets the paymaster and associated fields
+    /// Sets the paymaster and its gas limits and data. A separate signature can
+    /// be set before or after this call and is preserved.
+    ///
+    /// To replace an existing paymaster, call [`Self::clear_paymaster`] first,
+    /// then set the new paymaster fields and any new signature.
     pub fn paymaster(
         mut self,
         paymaster: Address,
@@ -950,45 +1026,53 @@ impl<'a> UserOperationBuilder<'a> {
         self.paymaster_verification_gas_limit = paymaster_verification_gas_limit;
         self.paymaster_post_op_gas_limit = paymaster_post_op_gas_limit;
         self.paymaster_data = paymaster_data;
+        self.needs_repack = true;
         self
     }
 
-    /// Clears the paymaster and associated fields
+    /// Clears the paymaster, its separate signature and the cached packed input.
     pub fn clear_paymaster(mut self) -> Self {
         self.paymaster = None;
         self.paymaster_verification_gas_limit = 0;
         self.paymaster_post_op_gas_limit = 0;
         self.paymaster_data = Bytes::new();
+        self.paymaster_signature = None;
+        self.packed_uo = None;
         self
     }
 
     /// Sets the pre-verification gas
     pub fn pre_verification_gas(mut self, pre_verification_gas: u128) -> Self {
         self.required.pre_verification_gas = pre_verification_gas;
+        self.needs_repack = true;
         self
     }
 
     /// Sets the verification gas limit
     pub fn verification_gas_limit(mut self, verification_gas_limit: u128) -> Self {
         self.required.verification_gas_limit = verification_gas_limit;
+        self.needs_repack = true;
         self
     }
 
     /// Sets the call gas limit
     pub fn call_gas_limit(mut self, call_gas_limit: u128) -> Self {
         self.required.call_gas_limit = call_gas_limit;
+        self.needs_repack = true;
         self
     }
 
     /// Sets the max fee per gas
     pub fn max_fee_per_gas(mut self, max_fee_per_gas: u128) -> Self {
         self.required.max_fee_per_gas = max_fee_per_gas;
+        self.needs_repack = true;
         self
     }
 
     /// Sets the max priority fee per gas
     pub fn max_priority_fee_per_gas(mut self, max_priority_fee_per_gas: u128) -> Self {
         self.required.max_priority_fee_per_gas = max_priority_fee_per_gas;
+        self.needs_repack = true;
         self
     }
 
@@ -998,18 +1082,21 @@ impl<'a> UserOperationBuilder<'a> {
         paymaster_verification_gas_limit: u128,
     ) -> Self {
         self.paymaster_verification_gas_limit = paymaster_verification_gas_limit;
+        self.needs_repack = true;
         self
     }
 
     /// Sets the paymaster post-op gas limit
     pub fn paymaster_post_op_gas_limit(mut self, paymaster_post_op_gas_limit: u128) -> Self {
         self.paymaster_post_op_gas_limit = paymaster_post_op_gas_limit;
+        self.needs_repack = true;
         self
     }
 
     /// Sets the packed user operation, if known beforehand
     pub fn packed(mut self, packed: PackedUserOperation) -> Self {
         self.packed_uo = Some(packed);
+        self.needs_repack = false;
         self
     }
 
@@ -1025,19 +1112,36 @@ impl<'a> UserOperationBuilder<'a> {
         self
     }
 
-    /// Sets the paymaster signature
-    /// PANICS if entry point version is < v0.9
+    /// Sets a separate v0.9+ signature. The final paymaster fields are checked at build time.
     pub fn paymaster_signature(mut self, paymaster_signature: Bytes) -> Self {
-        if self.entry_point_version < EntryPointVersion::V0_9 {
-            panic!("Paymaster signature is only supported for entry point v0.9+");
-        }
-
         self.paymaster_signature = Some(paymaster_signature);
         self
     }
 
-    /// Builds the UserOperation for the given entry point version
+    /// Builds a user operation from validated fields.
+    ///
+    /// # Panics
+    /// Panics if a separate paymaster signature violates the requirements of
+    /// [`Self::try_build`]. Use that method for untrusted input.
     pub fn build(self) -> UserOperation {
+        self.try_build().expect("invalid paymaster signature input")
+    }
+
+    /// A separate signature requires v0.9+, a nonzero paymaster, data ending in
+    /// the signature magic and 1..=65535 signature bytes. Already packed input
+    /// must contain the complete paymaster data, without a separate signature.
+    pub fn try_build(self) -> Result<UserOperation, &'static str> {
+        if let Some(signature) = &self.paymaster_signature {
+            if self.packed_uo.is_some() {
+                return Err("cannot combine a packed user operation with paymasterSignature");
+            }
+            validate_paymaster_signature(
+                self.entry_point_version,
+                self.paymaster,
+                &self.paymaster_data,
+                signature,
+            )?;
+        }
         let entry_point = self
             .chain_spec
             .entry_point_address(self.entry_point_version);
@@ -1064,6 +1168,7 @@ impl<'a> UserOperationBuilder<'a> {
             entry_point_version: self.entry_point_version,
             entry_point,
             chain_id: self.chain_spec.id,
+            maroo_pcl: self.chain_spec.uses_maroo_pcl(self.entry_point_version),
             hash: B256::ZERO,
             packed: PackedUserOperation::default(),
             calldata_gas_cost: 0,
@@ -1077,6 +1182,7 @@ impl<'a> UserOperationBuilder<'a> {
 
         let packed = self
             .packed_uo
+            .filter(|_| !self.needs_repack)
             .unwrap_or_else(|| pack_user_operation(uo.clone()));
         let hash = hash_packed_user_operation(
             &packed,
@@ -1089,14 +1195,39 @@ impl<'a> UserOperationBuilder<'a> {
         let (calldata_gas_cost, calldata_floor_gas_limit) =
             super::calc_calldata_gas_costs(&packed, self.chain_spec);
 
-        UserOperation {
+        Ok(UserOperation {
             hash,
             packed,
             calldata_gas_cost,
             calldata_floor_gas_limit,
             ..uo
-        }
+        })
     }
+}
+
+/// Validate a separate paymaster signature before building a user operation.
+/// The magic suffix must already be present in the data signed by the account.
+pub fn validate_paymaster_signature(
+    version: EntryPointVersion,
+    paymaster: Option<Address>,
+    data: &[u8],
+    signature: &[u8],
+) -> Result<(), &'static str> {
+    if version < EntryPointVersion::V0_9 {
+        return Err("paymasterSignature requires EntryPoint v0.9+");
+    }
+    if paymaster.is_none_or(|addr| addr.is_zero()) {
+        return Err("paymasterSignature requires a nonzero paymaster");
+    }
+    if !data.ends_with(&PAYMASTER_SIG_MAGIC) {
+        return Err(
+            "paymasterData must end with 0x22e325a297439656 when paymasterSignature is present",
+        );
+    }
+    if signature.is_empty() || signature.len() > u16::MAX as usize {
+        return Err("paymasterSignature must contain 1 to 65535 bytes");
+    }
+    Ok(())
 }
 
 fn pack_user_operation(uo: UserOperation) -> PackedUserOperation {
@@ -1118,23 +1249,14 @@ fn pack_user_operation(uo: UserOperation) -> PackedUserOperation {
         paymaster_and_data.extend_from_slice(&pvgl);
         paymaster_and_data.extend_from_slice(&pogl);
 
-        if let Some(paymaster_signature) = uo.paymaster_signature {
-            // ignore the paymaster signature if paymaster and data doesn't end with the magic
-            if !uo.paymaster_data.ends_with(&PAYMASTER_SIG_MAGIC) {
-                paymaster_and_data.extend_from_slice(&uo.paymaster_data);
-            } else {
-                // remove the magic bytes from the end of paymaster and data
-                paymaster_and_data.extend_from_slice(
-                    &uo.paymaster_data[..uo.paymaster_data.len() - PAYMASTER_SIG_MAGIC.len()],
-                );
-                // append the paymaster signature
-                paymaster_and_data.extend_from_slice(&paymaster_signature);
-                // append the length of the paymaster signature in 2 bytes
-                paymaster_and_data
-                    .extend_from_slice(&(paymaster_signature.len() as u16).to_be_bytes());
-                // append the magic bytes
-                paymaster_and_data.extend_from_slice(&PAYMASTER_SIG_MAGIC);
-            }
+        if let Some(signature) = &uo.paymaster_signature {
+            let offset = uo.paymaster_data.len() - PAYMASTER_SIG_MAGIC.len();
+            paymaster_and_data.extend_from_slice(&uo.paymaster_data[..offset]);
+            paymaster_and_data.extend_from_slice(signature);
+            let length =
+                u16::try_from(signature.len()).expect("paymaster signature length exceeds uint16");
+            paymaster_and_data.extend_from_slice(&length.to_be_bytes());
+            paymaster_and_data.extend_from_slice(&PAYMASTER_SIG_MAGIC);
         } else {
             paymaster_and_data.extend_from_slice(&uo.paymaster_data);
         }
@@ -1202,6 +1324,7 @@ fn hash_packed_user_operation(
             entry_point,
             chain_id,
             delegation_address,
+            entry_point_version,
         ),
     }
 }
@@ -1242,6 +1365,7 @@ fn hash_packed_user_operation_v0_8_plus(
     entry_point: Address,
     chain_id: u64,
     delegation_address: Option<Address>,
+    version: EntryPointVersion,
 ) -> B256 {
     let mut puo_no_sig: PackedUserOperationNoSig = puo.into();
 
@@ -1259,10 +1383,10 @@ fn hash_packed_user_operation_v0_8_plus(
         .into();
     }
 
-    // perform paymaster signature hash override
-    // if paymaster data length is incorrect, override will not be applied
+    // Only v0.9 excludes a nonempty paymaster signature from the signed data.
     let pd_len = puo_no_sig.paymasterAndData.len();
-    if pd_len >= MIN_PAYMASTER_DATA_WITH_SUFFIX_LEN
+    if version >= EntryPointVersion::V0_9
+        && pd_len >= MIN_PAYMASTER_DATA_WITH_SUFFIX_LEN
         && puo_no_sig.paymasterAndData.ends_with(&PAYMASTER_SIG_MAGIC)
     {
         let paymaster_signature_length = u16::from_be_bytes(
@@ -1272,14 +1396,14 @@ fn hash_packed_user_operation_v0_8_plus(
                 .unwrap(),
         ) as usize;
 
-        if pd_len >= paymaster_signature_length + MIN_PAYMASTER_DATA_WITH_SUFFIX_LEN {
+        if paymaster_signature_length > pd_len - MIN_PAYMASTER_DATA_WITH_SUFFIX_LEN {
+            return INVALID_HASH;
+        }
+        if paymaster_signature_length != 0 {
             // remove the paymaster signature, length, and magic bytes from the paymaster and data
             let pd_no_sig = &puo_no_sig.paymasterAndData
                 [..pd_len - PAYMASTER_SIG_MAGIC.len() - 2 - paymaster_signature_length];
             puo_no_sig.paymasterAndData = [pd_no_sig, &PAYMASTER_SIG_MAGIC].concat().into();
-        } else {
-            // paymaster signature is invalid, return invalid hash
-            return INVALID_HASH;
         }
     }
 
@@ -1556,6 +1680,223 @@ mod tests {
         .unwrap()
         .build();
         assert_eq!(uo.hash(), hash);
+    }
+
+    fn v09_with_paymaster(cs: &ChainSpec) -> UserOperationBuilder<'_> {
+        UserOperationBuilder::new(
+            cs,
+            EntryPointVersion::V0_9,
+            UserOperationRequiredFields {
+                sender: Address::ZERO,
+                nonce: U256::ZERO,
+                call_data: bytes!("8dd7712f"),
+                call_gas_limit: 63_000,
+                verification_gas_limit: 100_000,
+                pre_verification_gas: 50_000,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 3,
+                signature: Bytes::new(),
+            },
+        )
+        .paymaster(
+            Address::from([1; 20]),
+            80_000,
+            30_000,
+            Bytes::from_static(&PAYMASTER_SIG_MAGIC),
+        )
+    }
+
+    #[test]
+    fn maroo_v09_execute_counts_packed_paymaster_signature() {
+        let cs = ChainSpec {
+            maroo_pcl_enabled: true,
+            ..Default::default()
+        };
+        // The signature is omitted from the hash but included in executeUserOp.
+        // 52 fixed + signature + 2 length + 8 magic crosses a 32-byte boundary.
+        let short = v09_with_paymaster(&cs)
+            .paymaster_signature(bytes!("0101"))
+            .build();
+        let long = v09_with_paymaster(&cs)
+            .paymaster_signature(bytes!("010101"))
+            .build();
+        assert_eq!(short.hash(), long.hash());
+        assert_eq!(short.packed().paymasterAndData.len(), 64);
+        assert_eq!(long.packed().paymasterAndData.len(), 65);
+        // L = 580 and 612, both with quad = 2.
+        assert_eq!(
+            long.max_gas_cost() - short.max_gas_cost(),
+            U256::from(3 * 9 * 32)
+        );
+        assert!(long.bundle_gas_limit_without_pvg() > short.bundle_gas_limit_without_pvg());
+    }
+
+    #[test]
+    fn heap_size_counts_both_copies_of_paymaster_signature() {
+        let cs = ChainSpec::default();
+        let size = |len| {
+            v09_with_paymaster(&cs)
+                .paymaster_signature(vec![1; len].into())
+                .build()
+                .heap_size()
+        };
+        assert_eq!(size(65) - size(1), 2 * (65 - 1));
+    }
+
+    #[test]
+    fn replace_paymaster_after_clearing_packed_or_unpacked_input() {
+        let cs = ChainSpec::default();
+        let old = v09_with_paymaster(&cs)
+            .paymaster_signature(bytes!("010203"))
+            .build();
+        let packed = UserOperationBuilder::from_packed(
+            old.clone().pack(),
+            &cs,
+            EntryPointVersion::V0_9,
+            None,
+        )
+        .unwrap();
+        let new_paymaster = Address::from([2; 20]);
+        let data = Bytes::from_static(&PAYMASTER_SIG_MAGIC);
+        let signature = bytes!("aabb");
+
+        for builder in [packed, UserOperationBuilder::from_uo(old, &cs)] {
+            let updated = builder
+                .clear_paymaster()
+                .paymaster_signature(signature.clone())
+                .paymaster(new_paymaster, 40_000, 20_000, data.clone())
+                .try_build()
+                .unwrap();
+            assert_eq!(updated.paymaster(), Some(new_paymaster));
+            assert_eq!(updated.paymaster_signature(), Some(&signature));
+            assert_eq!(
+                &updated.packed().paymasterAndData[PAYMASTER_HEADER_LEN..],
+                &[&[0xaa, 0xbb, 0, 2][..], &PAYMASTER_SIG_MAGIC].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn packed_operation_reflects_field_updates() {
+        let cs = ChainSpec::default();
+        let packed = PackedUserOperation {
+            paymasterAndData: vec![1; PAYMASTER_HEADER_LEN].into(),
+            ..Default::default()
+        };
+        let builder = || {
+            UserOperationBuilder::from_packed(packed.clone(), &cs, EntryPointVersion::V0_9, None)
+                .unwrap()
+        };
+        assert_eq!(builder().build().packed(), &packed);
+        assert!(
+            builder()
+                .clear_paymaster()
+                .build()
+                .packed()
+                .paymasterAndData
+                .is_empty()
+        );
+
+        // Each setter must work on its own, without relying on a previous update.
+        for updated in [
+            builder().factory(Address::from([2; 20]), bytes!("01")),
+            builder().paymaster(Address::from([3; 20]), 10, 20, bytes!("cafe")),
+            builder().pre_verification_gas(1),
+            builder().verification_gas_limit(2),
+            builder().call_gas_limit(3),
+            builder().max_fee_per_gas(4),
+            builder().max_priority_fee_per_gas(5),
+            builder().paymaster_verification_gas_limit(6),
+            builder().paymaster_post_op_gas_limit(7),
+        ] {
+            let op = updated.build();
+            assert_ne!(op.packed(), &packed);
+            assert_eq!(op, UserOperationBuilder::from_uo(op.clone(), &cs).build());
+        }
+    }
+
+    #[test]
+    fn separate_signature_requires_unpacked_paymaster_fields() {
+        let cs = ChainSpec::default();
+        let packed = PackedUserOperation {
+            paymasterAndData: [&[1u8; PAYMASTER_HEADER_LEN][..], &PAYMASTER_SIG_MAGIC]
+                .concat()
+                .into(),
+            ..Default::default()
+        };
+        let builder = || {
+            UserOperationBuilder::from_packed(packed.clone(), &cs, EntryPointVersion::V0_9, None)
+                .unwrap()
+        };
+        assert!(
+            builder()
+                .paymaster_signature(bytes!("01"))
+                .try_build()
+                .is_err()
+        );
+        assert!(
+            builder()
+                .call_gas_limit(1)
+                .paymaster_signature(bytes!("01"))
+                .try_build()
+                .is_err()
+        );
+
+        let signed = UserOperationBuilder::from_uo(builder().build(), &cs)
+            .paymaster_signature(bytes!("01"))
+            .try_build()
+            .unwrap();
+        assert_eq!(
+            signed.packed().paymasterAndData.len(),
+            packed.paymasterAndData.len() + 3
+        );
+        let cleared = UserOperationBuilder::from_uo(signed, &cs)
+            .clear_paymaster()
+            .try_build()
+            .unwrap();
+        assert!(cleared.paymaster_signature().is_none());
+        assert!(cleared.packed().paymasterAndData.is_empty());
+    }
+
+    #[test]
+    fn packed_paymaster_signature_hash_boundaries() {
+        let cs = ChainSpec {
+            id: 450815,
+            ..Default::default()
+        };
+        let hash = |version, suffix: &[u8]| {
+            let packed = PackedUserOperation {
+                sender: Address::repeat_byte(1),
+                callData: bytes!("8dd7712f"),
+                accountGasLimits: concat_u128_be(100_000, 100_000).into(),
+                preVerificationGas: U256::from(100_000),
+                gasFees: concat_u128_be(1_000_000_000, 3_000_000_000).into(),
+                paymasterAndData: [
+                    &[2u8; 20][..],
+                    &concat_u128_be(80_000, 30_000),
+                    suffix,
+                    &PAYMASTER_SIG_MAGIC,
+                ]
+                .concat()
+                .into(),
+                ..Default::default()
+            };
+            UserOperationBuilder::from_packed(packed, &cs, version, None)
+                .unwrap()
+                .build()
+                .hash()
+        };
+        // Maroo 4b09b378 getUserOpHash keeps the zero length field in the signed bytes.
+        assert_eq!(
+            hash(EntryPointVersion::V0_9, &[0, 0]),
+            b256!("2f841e94b830ee1d2a7fc84448d6894772fe22f99d4ce861c8d7c1b8ab9ea8a6")
+        );
+        for version in [EntryPointVersion::V0_8, EntryPointVersion::V0_9] {
+            assert_eq!(
+                hash(version, &[]) == hash(version, &[42, 0, 1]),
+                version == EntryPointVersion::V0_9
+            );
+        }
     }
 
     #[test]

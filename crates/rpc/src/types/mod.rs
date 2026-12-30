@@ -22,7 +22,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{
     eth::EthRpcError,
-    utils::{FromRpcType, IntoRundlerType, TryFromRpcType, TryIntoRundlerType},
+    utils::{IntoRundlerType, TryFromRpcType, TryIntoRundlerType},
 };
 
 mod permissions;
@@ -156,19 +156,19 @@ pub(crate) enum RpcUserOperationOptionalGas {
     V0_7(RpcUserOperationOptionalGasV0_7),
 }
 
-impl FromRpcType<RpcUserOperationOptionalGas> for UserOperationOptionalGas {
-    fn from_rpc_type(
+impl TryFromRpcType<RpcUserOperationOptionalGas> for UserOperationOptionalGas {
+    fn try_from_rpc_type(
         op: RpcUserOperationOptionalGas,
         chain_spec: &ChainSpec,
         ep_version: EntryPointVersion,
-    ) -> Self {
+    ) -> Result<Self, EthRpcError> {
         match op {
             RpcUserOperationOptionalGas::V0_6(op) => {
-                UserOperationOptionalGas::V0_6(op.into_rundler_type(chain_spec, ep_version))
+                Ok(Self::V0_6(op.into_rundler_type(chain_spec, ep_version)))
             }
-            RpcUserOperationOptionalGas::V0_7(op) => {
-                UserOperationOptionalGas::V0_7(op.into_rundler_type(chain_spec, ep_version))
-            }
+            RpcUserOperationOptionalGas::V0_7(op) => Ok(Self::V0_7(
+                op.try_into_rundler_type(chain_spec, ep_version)?,
+            )),
         }
     }
 }
@@ -429,4 +429,97 @@ pub enum RpcDelegationStatus {
     },
     /// Delegation status is unknown.
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::Bytes;
+    use jsonrpsee::types::Params;
+    use rundler_types::UserOperation as _;
+
+    use super::*;
+
+    fn request(paymaster: &str, data: &str, signature_len: usize) -> String {
+        let signature = "01".repeat(signature_len);
+        format!(
+            r#"{{
+            "sender":"0x0000000000000000000000000000000000000001",
+            "nonce":"0x0","callData":"0x8dd7712f","signature":"0x",
+            "callGasLimit":"0x186a0","verificationGasLimit":"0x186a0",
+            "preVerificationGas":"0xc350","maxFeePerGas":"0x3","maxPriorityFeePerGas":"0x1",
+            "factory":"0x0000000000000000000000000000000000000002","factoryData":"0x01",
+            "paymaster":{paymaster},"paymasterData":"0x{data}","paymasterSignature":"0x{signature}"
+        }}"#
+        )
+    }
+
+    const PAYMASTER: &str = r#""0x0000000000000000000000000000000000000003""#;
+    const MAGIC: &str = "22e325a297439656";
+
+    #[test]
+    fn submit_and_estimate_validate_paymaster_signature() {
+        let cs = ChainSpec::default();
+        for (version, pm, data, len, valid) in [
+            (EntryPointVersion::V0_7, PAYMASTER, MAGIC, 1, false),
+            (EntryPointVersion::V0_8, PAYMASTER, MAGIC, 1, false),
+            (EntryPointVersion::V0_9, "null", MAGIC, 1, false),
+            (EntryPointVersion::V0_9, PAYMASTER, "cafe", 65, false),
+            (EntryPointVersion::V0_9, PAYMASTER, MAGIC, 0, false),
+            (EntryPointVersion::V0_9, PAYMASTER, MAGIC, 1, true),
+            (EntryPointVersion::V0_9, PAYMASTER, MAGIC, 65535, true),
+            (EntryPointVersion::V0_9, PAYMASTER, MAGIC, 65536, false),
+        ] {
+            let json = request(pm, data, len);
+            let params = Params::new(Some(&json));
+            let estimate = UserOperationOptionalGas::try_from_rpc_type(
+                params.parse::<RpcUserOperationOptionalGas>().unwrap(),
+                &cs,
+                version,
+            );
+            let submit = UserOperationVariant::try_from_rpc_type(
+                params.parse::<RpcUserOperation>().unwrap(),
+                &cs,
+                version,
+            );
+            if valid {
+                let UserOperationOptionalGas::V0_7(op) = estimate.unwrap() else {
+                    panic!("expected packed operation")
+                };
+                let UserOperationVariant::V0_7(full) = submit.unwrap() else {
+                    panic!("expected packed operation")
+                };
+                assert_eq!(full.packed().paymasterAndData.len(), 62 + len);
+                assert_eq!(
+                    op.into_user_operation_builder(&cs, 100_000, 100_000, 0)
+                        .build()
+                        .packed(),
+                    full.packed()
+                );
+            } else {
+                assert!(matches!(estimate, Err(EthRpcError::InvalidParams(_))));
+                assert!(matches!(submit, Err(EthRpcError::InvalidParams(_))));
+            }
+        }
+    }
+
+    #[test]
+    fn estimate_size_matches_packed_operation() {
+        let cs = ChainSpec::default();
+        let UserOperationOptionalGas::V0_7(mut op) = UserOperationOptionalGas::try_from_rpc_type(
+            Params::new(Some(&request(PAYMASTER, MAGIC, 2)))
+                .parse::<RpcUserOperationOptionalGas>()
+                .unwrap(),
+            &cs,
+            EntryPointVersion::V0_9,
+        )
+        .unwrap() else {
+            panic!("expected packed operation")
+        };
+        // The header, two-byte signature length and magic occupy 62 bytes.
+        for len in [2, 3, 65] {
+            op.paymaster_signature = Some(Bytes::from(vec![1; len]));
+            let full = op.clone().into_user_operation_builder(&cs, 1, 1, 1).build();
+            assert_eq!(op.abi_encoded_size(), full.abi_encoded_size());
+        }
+    }
 }

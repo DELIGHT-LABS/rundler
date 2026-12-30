@@ -34,8 +34,14 @@ use rundler_contracts::{
         },
         UserOpsPerAggregator as UserOpsPerAggregatorV0_7, ValidationResult as ValidationResultV0_7,
     },
-    v0_8::ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
-    v0_9::ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
+    v0_8::{
+        ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
+        MAROO_ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
+    },
+    v0_9::{
+        ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
+        MAROO_ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
+    },
 };
 use rundler_types::{
     EntryPointVersion, GasFees, UserOperation as _, UserOpsPerAggregator, ValidationOutput,
@@ -113,7 +119,7 @@ where
     D: Send + Sync,
 {
     fn version(&self) -> EntryPointVersion {
-        EntryPointVersion::V0_7
+        self.ep_version
     }
 
     fn address(&self) -> &Address {
@@ -584,7 +590,13 @@ where
                 unreachable!("v0.7 entry point ABI created with v0.6 entry point version")
             }
             EntryPointVersion::V0_7 => &ENTRY_POINT_SIMULATIONS_V0_7_DEPLOYED_BYTECODE,
+            EntryPointVersion::V0_8 if self.chain_spec.maroo_pcl_enabled => {
+                &MAROO_ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE
+            }
             EntryPointVersion::V0_8 => &ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
+            EntryPointVersion::V0_9 if self.chain_spec.maroo_pcl_enabled => {
+                &MAROO_ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE
+            }
             EntryPointVersion::V0_9 => &ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
         }
     }
@@ -899,5 +911,51 @@ fn add_authorization_tuple(
 ) {
     if let Some(authorization) = authorization {
         authorization_utils::apply_7702_overrides(state_override, sender, authorization.address);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_provider::ProviderBuilder;
+    use rundler_types::EntryPointAbiVersion;
+
+    use super::*;
+
+    #[test]
+    fn maroo_simulation_bytecode_is_version_and_chain_specific() {
+        let provider = ProviderBuilder::new()
+            .network::<AnyNetwork>()
+            .connect_http("http://127.0.0.1:8545".parse().unwrap());
+        for (version, standard, maroo) in [
+            (
+                EntryPointVersion::V0_7,
+                &ENTRY_POINT_SIMULATIONS_V0_7_DEPLOYED_BYTECODE,
+                &ENTRY_POINT_SIMULATIONS_V0_7_DEPLOYED_BYTECODE,
+            ),
+            (
+                EntryPointVersion::V0_8,
+                &ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
+                &MAROO_ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
+            ),
+            (
+                EntryPointVersion::V0_9,
+                &ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
+                &MAROO_ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
+            ),
+        ] {
+            for enabled in [false, true] {
+                let spec = ChainSpec {
+                    maroo_pcl_enabled: enabled,
+                    ..Default::default()
+                };
+                let ep = EntryPointProvider::new(spec, version, 0, 0, 0, 0, provider.clone(), ());
+                assert_eq!(ep.version(), version);
+                assert_eq!(ep.version().abi_version(), EntryPointAbiVersion::V0_7);
+                assert_eq!(
+                    ep.get_simulations_bytecode(),
+                    if enabled { maroo } else { standard }
+                );
+            }
+        }
     }
 }

@@ -26,6 +26,20 @@ Methods defined by the [ERC-7769 spec](https://eips.ethereum.org/EIPS/eip-7769#r
 | `eth_getUserOperationByHash`   |    ✅     |
 | `eth_getUserOperationReceipt`  |    ✅     |
 
+#### EntryPoint v0.9 paymaster signatures
+
+For `eth_estimateUserOperationGas` and `eth_sendUserOperation`, a separate
+`paymasterSignature` requires a nonzero `paymaster`, `paymasterData` ending
+in `0x22e325a297439656`, and a signature of 1 to 65,535 bytes. The pool applies
+the same checks to gRPC requests. Rundler preserves the caller's data and
+rejects a missing marker because appending it would change the signed hash.
+
+When estimating, use a placeholder of the same length as the final signature.
+Rundler budgets for nonzero signature bytes in pre-verification gas and keeps
+the provided signature for validation. If there is no separate signature,
+omit `paymasterSignature`. A zero-length suffix already packed in the data
+remains part of the hash.
+
 ### `debug_` Namespace
 
 Method defined by the [ERC-7769 spec](https://eips.ethereum.org/EIPS/eip-7769#rpc-methods-debug-namespace). Used only for debugging/testing and should be disabled on production APIs.

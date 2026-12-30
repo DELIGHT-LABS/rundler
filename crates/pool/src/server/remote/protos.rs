@@ -165,6 +165,7 @@ impl From<&v0_7::UserOperation> for UserOperation {
                 .map(|p| p.to_proto_bytes())
                 .unwrap_or_default(),
             paymaster_data: op.paymaster_data().to_proto_bytes(),
+            paymaster_signature: op.paymaster_signature().map(|sig| sig.to_proto_bytes()),
             paymaster_verification_gas_limit: op
                 .paymaster_verification_gas_limit()
                 .to_proto_bytes(),
@@ -225,6 +226,9 @@ impl TryUoFromProto<UserOperationV07> for v0_7::UserOperation {
                 op.paymaster_data.into(),
             );
         }
+        if let Some(signature) = op.paymaster_signature {
+            builder = builder.paymaster_signature(signature.into());
+        }
         if !op.factory.is_empty() {
             builder = builder.factory(from_bytes(&op.factory)?, op.factory_data.into());
         }
@@ -235,7 +239,7 @@ impl TryUoFromProto<UserOperationV07> for v0_7::UserOperation {
             builder = builder.aggregator(from_bytes(&op.aggregator)?);
         }
 
-        Ok(builder.build())
+        Ok(builder.try_build().map_err(|msg| anyhow!(msg))?)
     }
 }
 
@@ -851,7 +855,62 @@ impl TryUoFromProto<PoolOperationStatus> for RundlerPoolOperationStatus {
 mod tests {
     use alloy_primitives::{Address, B256, U256};
 
-    use super::{PoolOperationSummary, RundlerPoolOperationSummary};
+    use super::{
+        PoolOperationSummary, RundlerPoolOperationSummary, TryUoFromProto, UserOperation,
+        user_operation::Uo,
+    };
+
+    #[test]
+    fn roundtrip_preserves_paymaster_signature() {
+        use alloy_primitives::bytes;
+        use rundler_types::{
+            EntryPointVersion, UserOperationVariant,
+            chain::ChainSpec,
+            v0_7::{UserOperation as PackedOp, UserOperationBuilder},
+        };
+
+        let cs = ChainSpec::default();
+        let base = UserOperationBuilder::from_packed(
+            Default::default(),
+            &cs,
+            EntryPointVersion::V0_9,
+            None,
+        )
+        .unwrap()
+        .build();
+        let op = UserOperationBuilder::from_uo(base, &cs)
+            .paymaster(
+                Address::repeat_byte(3),
+                100,
+                200,
+                bytes!("aabb22e325a297439656"),
+            )
+            .paymaster_signature(bytes!("010203"))
+            .build();
+        let proto = UserOperation::from(&op);
+        let decoded = UserOperationVariant::try_uo_from_proto(proto.clone(), &cs).unwrap();
+        assert_eq!(decoded, UserOperationVariant::V0_7(op));
+        let Some(Uo::V07(mut wire)) = proto.uo else {
+            panic!("expected packed operation")
+        };
+        for len in [0, 65535, 65536] {
+            wire.paymaster_signature = Some(vec![1; len]);
+            assert_eq!(
+                PackedOp::try_uo_from_proto(wire.clone(), &cs).is_ok(),
+                len == 65535
+            );
+        }
+        wire.paymaster_signature = Some(vec![1]);
+        for paymaster in [vec![], vec![0; 20]] {
+            let mut invalid = wire.clone();
+            invalid.paymaster = paymaster;
+            assert!(PackedOp::try_uo_from_proto(invalid, &cs).is_err());
+        }
+        wire.paymaster_data.clear();
+        assert!(PackedOp::try_uo_from_proto(wire.clone(), &cs).is_err());
+        wire.paymaster_signature = None;
+        assert!(PackedOp::try_uo_from_proto(wire, &cs).is_ok());
+    }
 
     #[test]
     fn pool_operation_summary_roundtrip_preserves_fee_fields() {

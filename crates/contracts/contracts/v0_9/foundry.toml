@@ -11,8 +11,10 @@ evm_version = 'cancun'
 via_ir = true
 
 remappings = [
+    'maroo/=../common/maroo/',
+    'rundler/=src/',
     '@account-abstraction=lib/account-abstraction/contracts/',
     '@openzeppelin=../v0_7/lib/openzeppelin-contracts/',
 ]
 
-allow_paths = ["../v0_7/lib"]
+allow_paths = ["../v0_7/lib", "../common/maroo"]

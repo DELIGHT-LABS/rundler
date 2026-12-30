@@ -136,6 +136,33 @@ pub struct EntryPointBuilderSettings {
     pub builders: Vec<BuilderSettings>,
 }
 
+impl EntryPointBuilderSettings {
+    fn validate(&self, chain_spec: &ChainSpec) -> anyhow::Result<()> {
+        let mut seen_filter_ids = HashSet::new();
+        for builder in &self.builders {
+            anyhow::ensure!(
+                seen_filter_ids.insert(builder.filter_id.as_deref()),
+                "Entry point {:?} has duplicate builder config for filter_id {:?}",
+                self.address,
+                builder.filter_id
+            );
+            if builder.submission_proxy.is_some() {
+                anyhow::ensure!(
+                    self.version < EntryPointVersion::V0_9,
+                    "Submission proxies are not supported for entry point v0.9+ ({:?})",
+                    self.address
+                );
+                anyhow::ensure!(
+                    !chain_spec.uses_maroo_pcl(self.version),
+                    "Maroo PCL requires direct submission to entry point {:?}",
+                    self.address
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Builder task
 pub struct BuilderTask<Pool, Providers> {
     args: Args,
@@ -178,6 +205,10 @@ where
     where
         T: TaskSpawnerExt,
     {
+        for ep in &self.args.entry_points {
+            ep.validate(&self.args.chain_spec)?;
+        }
+
         let mut bundle_sender_actions = vec![];
 
         let num_required_signers = self.args.num_signers as usize;
@@ -206,28 +237,7 @@ where
         let mut entrypoint_infos: Vec<EntrypointInfo> = vec![];
         let mut proposers: HashMap<ProposerKey, Box<dyn BundleProposerT>> = HashMap::new();
         for ep in &self.args.entry_points {
-            // Enforce unique filter_ids per entrypoint
-            let mut seen_filter_ids: HashSet<Option<String>> = HashSet::new();
             for builder in &ep.builders {
-                if !seen_filter_ids.insert(builder.filter_id.clone()) {
-                    return Err(anyhow::anyhow!(
-                        "Entry point {:?} has duplicate builder config for filter_id {:?}",
-                        ep.address,
-                        builder.filter_id
-                    ));
-                }
-            }
-
-            // Create an assigner entry and proposer for each builder configuration
-            for builder in &ep.builders {
-                // Submission proxies are not supported for v0.9+ entrypoints
-                if builder.submission_proxy.is_some() && ep.version >= EntryPointVersion::V0_9 {
-                    return Err(anyhow::anyhow!(
-                        "Submission proxies are not supported for entry point v0.9+ ({:?})",
-                        ep.address
-                    ));
-                }
-
                 let filter_id = builder.filter_id.clone();
                 let proposer_key = (ep.address, filter_id.clone());
 
@@ -566,5 +576,38 @@ where
         task_spawner.spawn_critical("bundle sender", builder.send_bundles_in_loop(ts));
 
         Ok(send_bundle_tx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submission_proxy_support_by_entry_point() {
+        for (version, standard_proxy, maroo_proxy) in [
+            (EntryPointVersion::V0_6, true, false),
+            (EntryPointVersion::V0_7, true, true),
+            (EntryPointVersion::V0_8, true, false),
+            (EntryPointVersion::V0_9, false, false),
+        ] {
+            let mut ep = EntryPointBuilderSettings {
+                address: Address::ZERO,
+                version,
+                mempool_configs: HashMap::new(),
+                builders: vec![BuilderSettings {
+                    submission_proxy: Some(Address::repeat_byte(1)),
+                    filter_id: None,
+                }],
+            };
+            let maroo = ChainSpec {
+                maroo_pcl_enabled: true,
+                ..Default::default()
+            };
+            assert_eq!(ep.validate(&ChainSpec::default()).is_ok(), standard_proxy);
+            assert_eq!(ep.validate(&maroo).is_ok(), maroo_proxy);
+            ep.builders[0].submission_proxy = None;
+            ep.validate(&maroo).unwrap();
+        }
     }
 }

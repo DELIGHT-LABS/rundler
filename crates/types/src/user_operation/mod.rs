@@ -28,6 +28,61 @@ pub mod v0_7;
 
 use crate::{Entity, aggregator::AggregatorCosts, authorization::Eip7702Auth, chain::ChainSpec};
 
+// Maroo EntryPoint INTERNAL-15 B-1. Prefund pays for execution, while the bundle
+// must also satisfy both innerHandleOp gasleft checks and the outer CALL's EIP-150 cap.
+struct MarooGas {
+    call: u128,
+    wrapper_overhead: u128,
+    encoding: u128,
+}
+
+impl MarooGas {
+    const POST_EXEC: u128 = 60_000;
+
+    fn new(call: u128, length: usize) -> Self {
+        let len = length as u128;
+        let words = len.div_ceil(32) + 16;
+        let quad = words * words / 512;
+        Self {
+            call,
+            // floor(call * 64 / 63) = call + floor(call / 63).
+            wrapper_overhead: if len == 0 {
+                0
+            } else {
+                call / 63 + 64 + (100_000 + 5 * len + quad) + 150_000 + (10_000 + 2 * len)
+            },
+            encoding: 2 * len + 3 * quad,
+        }
+    }
+
+    fn prefund_overhead(&self) -> u128 {
+        if self.wrapper_overhead == 0 {
+            return 0;
+        }
+        self.wrapper_overhead + Self::POST_EXEC + self.encoding
+    }
+
+    // Includes the postOp reserve, excludes the call gas already counted by the caller.
+    fn execution_buffer(&self, post_op: u128) -> u128 {
+        let wrapper = if self.wrapper_overhead == 0 {
+            0
+        } else {
+            self.call.saturating_add(self.wrapper_overhead)
+        };
+        let forward = wrapper.saturating_add(500);
+        let post_exec = post_op
+            .saturating_add(post_op / 63)
+            .saturating_add(Self::POST_EXEC);
+        let guard = forward
+            .saturating_add(forward.div_ceil(63))
+            .max(wrapper.saturating_add(post_exec));
+        let inner = guard.saturating_add(self.encoding);
+        inner
+            .saturating_add(inner.div_ceil(63))
+            .saturating_sub(self.call)
+    }
+}
+
 /// A user op must be valid for at least this long into the future to be included.
 pub const TIME_RANGE_BUFFER: Duration = Duration::from_secs(60);
 
@@ -374,7 +429,15 @@ pub trait UserOperation: Debug + Clone + Send + Sync + 'static {
             let total_vgl = self.total_verification_gas_limit();
             let cgl = self.call_gas_limit();
 
-            let gas_limits = total_vgl + self.required_pre_execution_buffer() + cgl;
+            // Packed B-1 operations account for postOp separately in the
+            // bundle limit. Charge the same amount here, including postOp once.
+            let gas_limits = if chain_spec.uses_maroo_pcl(self.entry_point_version())
+                && self.entry_point_version() != EntryPointVersion::V0_6
+            {
+                self.bundle_gas_limit_without_pvg()
+            } else {
+                total_vgl + self.required_pre_execution_buffer() + cgl
+            };
             base_pvg.saturating_add(gas_limits)
         } else {
             base_pvg
@@ -386,9 +449,9 @@ pub trait UserOperation: Debug + Clone + Send + Sync + 'static {
 
     /// Returns the required pre-execution buffer
     ///
-    /// This should capture all of the gas that is needed to execute the user operation,
-    /// minus the call gas limit. The entry point will check for this buffer before
-    /// executing the user operation.
+    /// Gas needed before execution in addition to the call gas limit.
+    /// Packed Maroo operations exclude the postOp limit added separately
+    /// by `bundle_gas_limit_without_pvg`.
     fn required_pre_execution_buffer(&self) -> u128;
 
     /// Returns the limit of gas that may be used used prior to the execution of the user operation
@@ -940,7 +1003,167 @@ pub(crate) fn default_if_none_or_equal<V: Copy + PartialEq>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        v0_6::{UserOperationBuilder as BuilderV06, UserOperationRequiredFields as FieldsV06},
+        v0_7::{
+            UserOperationBuilder as PackedBuilder, UserOperationRequiredFields as PackedFields,
+        },
+        *,
+    };
+
+    // Evaluate the Solidity guards after forwarding to innerHandleOp and
+    // encoding execCall. Do not rely on the builder's 5% transaction margin.
+    fn assert_maroo_gas(
+        op: &impl UserOperation,
+        cs: &ChainSpec,
+        len: u128,
+        base: u128,
+        post: u128,
+    ) {
+        let call = op.call_gas_limit();
+        let words = len.div_ceil(32) + 16;
+        let quad = words * words / 512;
+        let wrapper = if len == 0 {
+            0
+        } else {
+            call * 64 / 63 + 64 + 100_000 + 5 * len + quad + 150_000 + 10_000 + 2 * len
+        };
+        let encoding = 2 * len + 3 * quad;
+        let exec = if len == 0 {
+            call
+        } else {
+            wrapper + 60_000 + encoding
+        };
+        assert_eq!(
+            op.max_gas_cost(),
+            U256::from(base + exec) * U256::from(op.max_fee_per_gas())
+        );
+        let outer = op.bundle_gas_limit(cs, Some(1))
+            - op.pre_verification_bundle_gas_limit(cs, Some(1))
+            - op.total_verification_gas_limit();
+        let remaining = outer * 63 / 64 - encoding;
+        assert!(remaining * 63 / 64 >= wrapper + 500);
+        assert!(remaining >= wrapper + post * 64 / 63 + 60_000);
+
+        // For non-empty packed calls the two guards already account for postOp.
+        // Invert the Solidity inequalities to detect any extra reserve.
+        if len != 0 && op.entry_point_version() != EntryPointVersion::V0_6 {
+            let inner = ((wrapper + 500) * 64)
+                .div_ceil(63)
+                .max(wrapper + post * 64 / 63 + 60_000)
+                + encoding;
+            assert_eq!(outer, (inner * 64).div_ceil(63));
+        }
+    }
+
+    #[test]
+    fn maroo_v06_uses_raw_length_and_verification_limit() {
+        let cs = ChainSpec {
+            maroo_pcl_enabled: true,
+            ..Default::default()
+        };
+        for paymaster in [
+            Bytes::new(),
+            Bytes::from(vec![0; 20]),
+            Bytes::from(vec![1; 20]),
+        ] {
+            for call_data in [
+                Bytes::new(),
+                Bytes::from_static(&[1]),
+                Bytes::from_static(&[0x8d, 0xd7, 0x71, 0x2f]),
+                Bytes::from(vec![1; 98_305]),
+            ] {
+                let len = call_data.len() as u128;
+                let op = BuilderV06::new(
+                    &cs,
+                    FieldsV06 {
+                        sender: Address::ZERO,
+                        nonce: U256::ZERO,
+                        init_code: Bytes::new(),
+                        call_data,
+                        call_gas_limit: 50_001,
+                        verification_gas_limit: 80_003,
+                        pre_verification_gas: 40_000,
+                        max_priority_fee_per_gas: 1,
+                        max_fee_per_gas: 7,
+                        paymaster_and_data: paymaster.clone(),
+                        signature: Bytes::new(),
+                    },
+                )
+                .build();
+                let base = 40_000 + 80_003 * if paymaster.first() == Some(&1) { 3 } else { 1 };
+                assert_maroo_gas(&op, &cs, len, base, 80_003);
+                let standard = BuilderV06::from_uo(op, &ChainSpec::default()).build();
+                let standard_base = 40_000 + 80_003 * if paymaster.is_empty() { 1 } else { 3 };
+                assert_eq!(
+                    standard.max_gas_cost(),
+                    U256::from((standard_base + 50_001) * 7)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn maroo_packed_prefund_and_inner_guards() {
+        let cs = ChainSpec {
+            maroo_pcl_enabled: true,
+            ..Default::default()
+        };
+        let mut large_execute = vec![0; 126 * 1024];
+        large_execute[..4].copy_from_slice(&[0x8d, 0xd7, 0x71, 0x2f]);
+        for version in [EntryPointVersion::V0_8, EntryPointVersion::V0_9] {
+            for (call_data, len) in [
+                (Bytes::new(), 0),
+                (Bytes::from_static(&[0x8d, 0xd7, 0x71]), 3),
+                (Bytes::from(vec![1; 98_305]), 98_305),
+                // 20+13 bytes of initCode, 4 of callData, 52+12 of paymasterAndData, 65 of signature.
+                (
+                    Bytes::from_static(&[0x8d, 0xd7, 0x71, 0x2f]),
+                    484 + 64 + 32 + 64 + 96,
+                ),
+                (
+                    Bytes::copy_from_slice(&large_execute),
+                    484 + 64 + 129_024 + 64 + 96,
+                ),
+            ] {
+                for call in [10_001, 10_000_000] {
+                    let op = PackedBuilder::new(
+                        &cs,
+                        version,
+                        PackedFields {
+                            sender: Address::ZERO,
+                            nonce: U256::ZERO,
+                            call_data: call_data.clone(),
+                            call_gas_limit: call,
+                            verification_gas_limit: 50_000,
+                            pre_verification_gas: 40_000,
+                            max_priority_fee_per_gas: 1,
+                            max_fee_per_gas: 1 << 115,
+                            signature: Bytes::from(vec![1; 65]),
+                        },
+                    )
+                    .factory(Address::from([1; 20]), Bytes::from(vec![1; 13]))
+                    .paymaster(
+                        Address::from([2; 20]),
+                        30_000,
+                        20_001,
+                        Bytes::from(vec![2; 12]),
+                    )
+                    .build();
+                    assert_maroo_gas(&op, &cs, len, 140_001, 20_001);
+                    let mut charged = cs.clone();
+                    charged.charge_gas_limit_via_pvg = true;
+                    let base = op.required_pre_verification_gas(&cs, 1, 0, None);
+                    assert_eq!(
+                        op.required_pre_verification_gas(&charged, 1, 0, None) - base,
+                        op.bundle_gas_limit_without_pvg()
+                    );
+                    let standard = PackedBuilder::from_uo(op, &ChainSpec::default()).build();
+                    assert_eq!(standard.max_gas_cost(), U256::from(140_001 + call) << 115);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_byte_array_abi_len() {

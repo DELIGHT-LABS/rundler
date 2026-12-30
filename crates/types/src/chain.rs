@@ -98,6 +98,9 @@ pub struct ChainSpec {
      */
     /// true if eip1559 is enabled, and thus priority fees are used
     pub eip1559_enabled: bool,
+    /// Use Maroo INTERNAL-15 B-1 gas and simulation rules for EntryPoint v0.6, v0.8 and v0.9.
+    #[serde(default)]
+    pub maroo_pcl_enabled: bool,
     /// true if eip7702 is enabled
     pub eip7702_enabled: bool,
     /// true if eip7623 is enabled, and thus the 7623 calldata floor mechanism is used
@@ -197,6 +200,7 @@ impl Default for ChainSpec {
             calldata_zero_byte_gas: 4,
             calldata_non_zero_byte_gas: 16,
             eip1559_enabled: true,
+            maroo_pcl_enabled: false,
             eip7702_enabled: false,
             eip7623_enabled: false,
             eip7623_calldata_floor_zero_byte_gas: 10,
@@ -223,6 +227,15 @@ impl Default for ChainSpec {
 }
 
 impl ChainSpec {
+    /// Whether this EntryPoint uses Maroo's B-1 wrapper and prefund rules.
+    pub fn uses_maroo_pcl(&self, version: EntryPointVersion) -> bool {
+        self.maroo_pcl_enabled
+            && matches!(
+                version,
+                EntryPointVersion::V0_6 | EntryPointVersion::V0_8 | EntryPointVersion::V0_9
+            )
+    }
+
     /// Get the deposit transfer overhead
     pub fn deposit_transfer_overhead(&self) -> u128 {
         self.deposit_transfer_overhead as u128

@@ -298,20 +298,16 @@ where
                 .estimate_gas_rejecting_failed_ops(&mut context, bundle_fees)
                 .await?;
             if let Some(gas_estimate) = gas_estimate {
+                // A changed bundle needs a fresh handleOps check and gas estimate.
+                if condition_not_met && self.reject_unmet_conditions(&mut context).await {
+                    continue;
+                }
+
                 tracing::debug!(
                     "Bundle proposal succeeded with {} ops and {:?} gas limit",
                     context.iter_ops().count(),
                     gas_estimate
                 );
-
-                // If a previous bundle condition was not met, check each of
-                // the conditions again to ensure they are met, rejecting OPs if they are not.
-                if condition_not_met {
-                    self.check_conditions_met(&mut context).await?;
-                    if context.is_empty() {
-                        break;
-                    }
-                }
 
                 // bundle built, record time
                 self.metrics
@@ -983,32 +979,26 @@ where
         context
     }
 
-    async fn check_conditions_met(
-        &self,
-        context: &mut ProposalContext<EP::UO>,
-    ) -> anyhow::Result<()> {
-        let futs = context
-            .iter_ops_with_simulations()
-            .enumerate()
-            .map(|(i, op)| async move {
-                self.check_op_conditions_met(&op.simulation.expected_storage)
-                    .await
-                    .map(|reason| (i, reason))
-            })
-            .collect::<Vec<_>>();
+    async fn reject_unmet_conditions(&self, context: &mut ProposalContext<EP::UO>) -> bool {
+        let checks = context.iter_ops_with_simulations().map(|op| async move {
+            self.check_op_conditions_met(&op.simulation.expected_storage)
+                .await
+                .map(|reason| (op.op.hash(), reason))
+        });
 
-        let to_reject = future::join_all(futs).await.into_iter().flatten();
-
-        for (index, reason) in to_reject {
-            self.emit(BuilderEvent::rejected_op(
-                self.builder_tag.clone(),
-                context.get_op_at(index)?.op.hash(),
-                OpRejectionReason::ConditionNotMet(reason),
-            ));
-            self.reject_index(context, index, false).await;
+        let mut changed = false;
+        for (hash, reason) in future::join_all(checks).await.into_iter().flatten() {
+            // Rejecting an op can change the indices of the remaining ops.
+            if self.reject_hash(context, hash).await {
+                self.emit(BuilderEvent::rejected_op(
+                    self.builder_tag.clone(),
+                    hash,
+                    OpRejectionReason::ConditionNotMet(reason),
+                ));
+                changed = true;
+            }
         }
-
-        Ok(())
+        changed
     }
 
     async fn check_op_conditions_met(
@@ -1135,19 +1125,18 @@ where
             .try_into()
             .context("estimated bundle gas limit is larger than u64::MAX")?;
 
-        // if EP v0.7+ and only 1 op, skip this call as simulation has already run a similar check
-        // v0.6 cannot do this as we need to check for postOp reverts
-        if self.ep_providers.entry_point().version() != EntryPointVersion::V0_6
-            && context.iter_ops().count() == 1
-        {
+        // Check the deployed Maroo EP even for a single empty call. Paymaster
+        // validation and the post-execution gas guard still apply without PCL.
+        let version = self.ep_providers.entry_point().version();
+        let check_execution =
+            version == EntryPointVersion::V0_6 || self.settings.chain_spec.uses_maroo_pcl(version);
+        if !check_execution && context.iter_ops().count() == 1 {
             return Ok(Some(gas_limit));
         }
 
         // validate the bundle to filter any rejected ops before sending
         let start = Instant::now();
-        // if not using a proxy, and using v0.7+, we can only run validation and skip execution
-        let validation_only = self.settings.submission_proxy.is_none()
-            && self.ep_providers.entry_point().version() != EntryPointVersion::V0_6;
+        let validation_only = self.settings.submission_proxy.is_none() && !check_execution;
 
         let handle_ops_out = self
             .ep_providers
@@ -2168,7 +2157,7 @@ impl<UO: UserOperation> ProposalContext<UO> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{sync::mpsc, time::Duration};
 
     use alloy_primitives::{Address, B256, utils::parse_units};
     use anyhow::anyhow;
@@ -3218,6 +3207,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn packed_bundle_gas_and_execution_mode() {
+        use rundler_provider::MockEntryPointV0_7;
+        use rundler_types::v0_7::{
+            UserOperationBuilder as PackedBuilder, UserOperationRequiredFields as PackedFields,
+        };
+
+        for (version, enabled, full_execution) in [
+            (EntryPointVersion::V0_7, true, false),
+            (EntryPointVersion::V0_8, false, false),
+            (EntryPointVersion::V0_9, false, false),
+            (EntryPointVersion::V0_8, true, true),
+            (EntryPointVersion::V0_9, true, true),
+        ] {
+            let cs = ChainSpec {
+                maroo_pcl_enabled: enabled,
+                ..Default::default()
+            };
+            for calls in [
+                vec![Bytes::new()],
+                vec![bytes(1)],
+                vec![Bytes::new(), bytes(1)],
+            ] {
+                let mut context = ProposalContext::new(Address::ZERO);
+                let group = context
+                    .groups_by_aggregator
+                    .entry(Address::ZERO)
+                    .or_default();
+                let mut expected = cs.transaction_intrinsic_gas();
+                let should_call = full_execution || calls.len() > 1;
+                for (sender, call_data) in (1..).zip(calls) {
+                    let op = PackedBuilder::new(
+                        &cs,
+                        version,
+                        PackedFields {
+                            sender: address(sender),
+                            nonce: U256::ZERO,
+                            call_data,
+                            call_gas_limit: 100_000,
+                            verification_gas_limit: 50_000,
+                            pre_verification_gas: 40_000,
+                            max_priority_fee_per_gas: 1,
+                            max_fee_per_gas: 3,
+                            signature: Bytes::new(),
+                        },
+                    )
+                    .build();
+                    expected += op.bundle_gas_limit(&cs, None);
+                    group.ops_with_simulations.push(OpWithSimulation {
+                        op,
+                        simulation: SimulationResult::default(),
+                        sponsored_da_gas: 0,
+                    });
+                }
+                let gas_limit =
+                    math::increase_by_percent(expected, BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT)
+                        as u64;
+                let mut ep = MockEntryPointV0_7::new();
+                ep.expect_version().return_const(version);
+                ep.expect_call_handle_ops()
+                    .times(usize::from(should_call))
+                    .withf(move |_, _, gas, _, _, validation_only| {
+                        *gas == gas_limit && *validation_only != full_execution
+                    })
+                    .returning(|_, _, _, _, _, _| Ok(HandleOpsOut::Success));
+                let proposer = BundleProposerImpl::new(
+                    "test".to_string(),
+                    ProvidersWithEntryPoint::new(
+                        Arc::new(MockEvmProvider::new()),
+                        Arc::new(ep),
+                        None::<Arc<MockDAGasOracleSync>>,
+                        Arc::new(MockFeeEstimator::new()),
+                    ),
+                    BundleProposerProviders::new(MockSimulator::new()),
+                    test_settings(cs.clone()),
+                    broadcast::channel(16).0,
+                );
+                let result = proposer
+                    .estimate_gas_rejecting_failed_ops(&mut context, GasFees::default())
+                    .await
+                    .unwrap();
+                assert_eq!(result, Some(gas_limit));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_bundle_gas_limit_with_paymaster_op() {
         let cs = ChainSpec::default();
         let op1 = op_with_gas(100_000, 100_000, 1_000_000, true); // has paymaster
@@ -3630,6 +3705,63 @@ mod tests {
 
         assert!(bundle.ops_per_aggregator.is_empty());
         assert_eq!(bundle.rejected_ops, vec![op]);
+    }
+
+    #[tokio::test]
+    async fn test_condition_not_met_revalidates_remaining_ops() {
+        let mut actual = ExpectedStorage::default();
+        let ops = (1..=3)
+            .map(|n| {
+                let addr = address(n + 10);
+                actual.insert(
+                    addr,
+                    U256::ZERO,
+                    if n == 3 { U256::ZERO } else { U256::from(1) },
+                );
+                MockOp {
+                    op: op_with_sender(address(n)),
+                    simulation_result: Box::new(move || {
+                        let mut expected_storage = ExpectedStorage::default();
+                        expected_storage.insert(addr, U256::ZERO, U256::ZERO);
+                        Ok(SimulationResult {
+                            expected_storage,
+                            ..Default::default()
+                        })
+                    }),
+                    perms: UserOperationPermissions::default(),
+                }
+            })
+            .collect();
+        let bundle = mock_make_bundle(
+            ops,
+            vec![],
+            vec![HandleOpsOut::Success, HandleOpsOut::Success],
+            vec![],
+            0,
+            0,
+            true,
+            actual,
+            false,
+            vec![],
+            None,
+            U256::MAX,
+            None,
+        )
+        .await;
+        let remaining = op_with_sender(address(3));
+        let expected_gas = math::increase_by_percent(
+            remaining.bundle_gas_limit(&ChainSpec::default(), Some(1)),
+            BUNDLE_TRANSACTION_GAS_OVERHEAD_PERCENT,
+        );
+        assert_eq!(
+            bundle.rejected_ops,
+            vec![op_with_sender(address(1)), op_with_sender(address(2))]
+        );
+        assert_eq!(bundle.ops_per_aggregator[0].user_ops, vec![remaining]);
+        assert_eq!(u128::from(bundle.gas_estimate), expected_gas);
+        let mut expected = ExpectedStorage::default();
+        expected.insert(address(13), U256::ZERO, U256::ZERO);
+        assert_eq!(bundle.expected_storage.0, expected.0);
     }
 
     #[tokio::test]
@@ -4275,6 +4407,18 @@ mod tests {
 
     const MAX_EXPECTED_STORAGE_SLOTS: usize = 100;
 
+    fn test_settings(chain_spec: ChainSpec) -> Settings {
+        Settings {
+            chain_spec,
+            target_bundle_gas: 10_000_000,
+            max_bundle_gas: 25_000_000,
+            da_gas_tracking_enabled: false,
+            max_expected_storage_slots: MAX_EXPECTED_STORAGE_SLOTS,
+            verification_gas_limit_efficiency_reject_threshold: 0.5,
+            submission_proxy: None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn mock_make_bundle(
         mock_ops: Vec<MockOp>,
@@ -4380,12 +4524,19 @@ mod tests {
         entry_point
             .expect_address()
             .return_const(chain_spec.entry_point_address_v0_6);
+        let (checked_tx, checked_rx) = mpsc::channel();
         for call_res in mock_handle_ops_call_results {
+            let checked_tx = checked_tx.clone();
             entry_point
                 .expect_call_handle_ops()
-                .times(..=1)
+                .times(usize::from(notify_condition_not_met)..=1)
                 .withf(move |_, &b, _, _, &p, _| b == sender_eoa && p == proxy_address)
-                .return_once(|_, _, _, _, _, _| Ok(call_res));
+                .return_once(move |ops, _, gas, _, _, validation_only| {
+                    if notify_condition_not_met {
+                        checked_tx.send((ops, gas, validation_only)).unwrap();
+                    }
+                    Ok(call_res)
+                });
         }
         for deposit in mock_paymaster_deposits {
             entry_point
@@ -4472,18 +4623,14 @@ mod tests {
             ),
             BundleProposerProviders::new(simulator),
             Settings {
-                chain_spec,
-                target_bundle_gas: 10_000_000,
-                max_bundle_gas: 25_000_000,
                 da_gas_tracking_enabled,
-                max_expected_storage_slots: MAX_EXPECTED_STORAGE_SLOTS,
-                verification_gas_limit_efficiency_reject_threshold: 0.5,
                 submission_proxy,
+                ..test_settings(chain_spec)
             },
             event_sender,
         );
 
-        proposer
+        let result = proposer
             .propose_typed_bundle(BundleProposalRequest {
                 ops,
                 sender_eoa,
@@ -4495,7 +4642,17 @@ mod tests {
                 required_op_fees,
                 condition_not_met: notify_condition_not_met,
             })
-            .await
+            .await;
+        if notify_condition_not_met
+            && let Ok(bundle) = &result
+            && !bundle.ops_per_aggregator.is_empty()
+        {
+            let (checked_ops, gas, validation_only) = checked_rx.try_iter().last().unwrap();
+            assert_eq!(checked_ops, bundle.ops_per_aggregator);
+            assert_eq!(gas, bundle.gas_estimate);
+            assert!(!validation_only);
+        }
+        result
     }
 
     fn address(n: u8) -> Address {

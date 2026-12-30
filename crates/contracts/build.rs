@@ -51,12 +51,12 @@ macro_rules! write_deployed_bytecode {
 }
 
 fn main() -> Result<(), Box<dyn error::Error>> {
-    // Watch only src subdirectories to avoid triggering on cache/lock file changes
-    println!("cargo:rerun-if-changed=contracts/v0_6/src");
-    println!("cargo:rerun-if-changed=contracts/v0_7/src");
-    println!("cargo:rerun-if-changed=contracts/v0_8/src");
-    println!("cargo:rerun-if-changed=contracts/v0_9/src");
-    println!("cargo:rerun-if-changed=contracts/common/src");
+    // Watch sources and configuration without triggering on cache or lock files.
+    for project in ["v0_6", "v0_7", "v0_8", "v0_9", "common"] {
+        println!("cargo:rerun-if-changed=contracts/{project}/src");
+        println!("cargo:rerun-if-changed=contracts/{project}/foundry.toml");
+    }
+    println!("cargo:rerun-if-changed=contracts/common/maroo/MarooSimulationBase.sol");
     println!("cargo:rerun-if-changed=contracts/bytecode");
     generate_v0_6_bindings()?;
     generate_v0_7_bindings()?;
@@ -102,6 +102,7 @@ fn generate_v0_8_bindings() -> Result<(), Box<dyn error::Error>> {
     )?;
 
     write_deployed_bytecode!("v0_8", EntryPointSimulations);
+    write_deployed_bytecode!("v0_8", MarooEntryPointSimulations);
 
     Ok(())
 }
@@ -114,6 +115,7 @@ fn generate_v0_9_bindings() -> Result<(), Box<dyn error::Error>> {
     )?;
 
     write_deployed_bytecode!("v0_9", EntryPointSimulations);
+    write_deployed_bytecode!("v0_9", MarooEntryPointSimulations);
 
     Ok(())
 }

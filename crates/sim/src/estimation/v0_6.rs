@@ -489,9 +489,12 @@ where
     }
 
     fn get_call(&self, op: Self::UO, args: &EstimateGasArgs) -> Bytes {
+        let overhead = op.maroo_prefund_overhead();
         estimateVerificationGasCall {
             args: ContractEstimateGasArgs {
                 entryPoint: *self.entry_point.address(),
+                prefundOverhead: U256::from(overhead.unwrap_or_default()),
+                marooPcl: overhead.is_some(),
                 userOp: op.into(),
                 minGas: U256::from(args.min_gas),
                 maxGas: U256::from(args.max_gas),
@@ -686,6 +689,46 @@ mod tests {
             },
         )
         .build()
+    }
+
+    #[test]
+    fn maroo_v06_verification_args_keep_empty_call_paymaster_rules() {
+        let (entry_point, _) = create_base_config();
+        let estimator = VerificationGasEstimatorSpecializationV06 { entry_point };
+        for (enabled, call_data, expected) in [
+            (true, Bytes::new(), 0),
+            (true, Bytes::from_static(&[1, 2, 3, 4]), 321_687),
+            (false, Bytes::from_static(&[1, 2, 3, 4]), 0),
+        ] {
+            let cs = ChainSpec {
+                maroo_pcl_enabled: enabled,
+                ..Default::default()
+            };
+            let op = UserOperationBuilder::new(
+                &cs,
+                UserOperationRequiredFields {
+                    call_data,
+                    call_gas_limit: 100_000,
+                    paymaster_and_data: Bytes::from(vec![1; 20]),
+                    ..Default::default()
+                },
+            )
+            .build();
+            let data = estimator.get_call(
+                op,
+                &EstimateGasArgs {
+                    block_hash: B256::ZERO,
+                    min_gas: 0,
+                    max_gas: 100_000,
+                    allowed_error_pct: 10,
+                    is_continuation: false,
+                    constant_fee: U256::from(1_000_000_000_000u64),
+                },
+            );
+            let args = estimateVerificationGasCall::abi_decode(&data).unwrap().args;
+            assert_eq!(args.marooPcl, enabled);
+            assert_eq!(args.prefundOverhead, U256::from(expected));
+        }
     }
 
     #[tokio::test]

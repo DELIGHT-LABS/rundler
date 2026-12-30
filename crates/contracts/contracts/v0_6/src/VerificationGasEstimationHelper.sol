@@ -23,12 +23,16 @@ contract VerificationGasEstimationHelper {
         uint256 allowedErrorPct;
         bool isContinuation;
         uint256 constantFee;
+        uint256 prefundOverhead;
+        bool marooPcl;
     }
 
     struct BinarySearchContext {
         IEntryPoint entryPoint;
         UserOperation userOp;
         uint256 constantFee;
+        uint256 prefundOverhead;
+        bool marooPcl;
     }
 
     function estimateVerificationGas(EstimateGasArgs calldata args) external {
@@ -39,13 +43,14 @@ contract VerificationGasEstimationHelper {
             BinarySearchContext({
                 entryPoint: args.entryPoint,
                 userOp: userOp,
+                prefundOverhead: args.prefundOverhead,
+                marooPcl: args.marooPcl,
                 constantFee: args.constantFee
             })
         );
 
         if (!args.isContinuation) {
             // Make one call at full gas to make sure success is even possible.
-            _setVerificationGas(userOp, args.maxGas, args.constantFee);
             (
                 bool success,
                 uint256 gasUsed,
@@ -81,7 +86,7 @@ contract VerificationGasEstimationHelper {
             context,
             (BinarySearchContext)
         );
-        _setVerificationGas(ctx.userOp, guess, ctx.constantFee);
+        _setVerificationGas(ctx, guess);
 
         bool success;
         bytes memory revertData;
@@ -103,10 +108,11 @@ contract VerificationGasEstimationHelper {
     }
 
     function _setVerificationGas(
-        UserOperation memory userOp,
-        uint256 gas,
-        uint256 constantFee
+        BinarySearchContext memory ctx,
+        uint256 gas
     ) internal pure {
+        UserOperation memory userOp = ctx.userOp;
+        uint256 constantFee = ctx.constantFee;
         userOp.verificationGasLimit = gas;
         if (userOp.paymasterAndData.length == 0 || constantFee == 0) {
             userOp.maxFeePerGas = 0;
@@ -117,6 +123,14 @@ contract VerificationGasEstimationHelper {
         uint256 totalGasLimit = userOp.verificationGasLimit +
             userOp.preVerificationGas +
             userOp.callGasLimit;
+        // The Maroo EP reserves two more verification limits for postOp.
+        // Only the wrapper overhead stays fixed across search guesses.
+        if (ctx.marooPcl) {
+            totalGasLimit += ctx.prefundOverhead;
+            if (address(bytes20(userOp.paymasterAndData)) != address(0)) {
+                totalGasLimit += 2 * gas;
+            }
+        }
         uint256 gasFees = constantFee.ceilDiv(totalGasLimit);
         userOp.maxFeePerGas = gasFees;
         userOp.maxPriorityFeePerGas = gasFees;

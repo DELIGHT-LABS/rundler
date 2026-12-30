@@ -120,6 +120,8 @@ message UserOperationV07 {
   bytes paymaster_verification_gas_limit = 12;
   // Paymaster post-op gas limit, zero if no paymaster
   bytes paymaster_post_op_gas_limit = 13;
+  // Separate paymaster signature for EntryPoint v0.9+.
+  optional bytes paymaster_signature = 22;
   // Address of the factory to use to create the sender account, empty if none
   bytes factory = 14;
   // Extra data to send to the factory, empty if no factory

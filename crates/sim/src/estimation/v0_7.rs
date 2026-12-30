@@ -570,8 +570,11 @@ fn construct_verification_args(
     op: UserOperation,
     args: &EstimateGasArgs,
 ) -> ContractEstimateGasArgs {
+    let overhead = op.maroo_prefund_overhead();
     ContractEstimateGasArgs {
         entryPointSimulations: entry_point,
+        prefundOverhead: U256::from(overhead.unwrap_or_default()),
+        marooPcl: overhead.is_some(),
         userOp: op.pack(),
         minGas: U256::from(args.min_gas),
         maxGas: U256::from(args.max_gas),
@@ -802,6 +805,104 @@ mod tests {
             paymaster_signature: None,
 
             entry_point_version: EntryPointVersion::V0_7,
+        }
+    }
+
+    #[test]
+    fn paymaster_signature_dummy_fill_covers_submission_pvg() {
+        use alloy_primitives::bytes;
+        let cs = ChainSpec {
+            maroo_pcl_enabled: true,
+            eip7623_enabled: false,
+            ..Default::default()
+        };
+        let mut op = demo_user_op_optional_gas(None);
+        op.entry_point_version = EntryPointVersion::V0_9;
+        op.sender = Address::repeat_byte(1);
+        op.call_data = bytes!("8dd7712f");
+        op.signature = Bytes::from(vec![1; 65]);
+        op.paymaster = Some(Address::repeat_byte(2));
+        op.paymaster_data = bytes!("22e325a297439656");
+        op.paymaster_signature = Some(Bytes::from(vec![0; 65]));
+        op.paymaster_post_op_gas_limit = Some(30_000);
+        op.max_priority_fee_per_gas = Some(1_000_000_000);
+        op.max_fee_per_gas = Some(3_000_000_000);
+        let build = |input: UserOperationOptionalGas| {
+            input
+                .into_user_operation_builder(&cs, 100_000, 100_000, 80_000)
+                .build()
+        };
+        let max = op.max_fill(&cs);
+        assert_eq!(&max.packed().paymasterAndData[52..117], &[0xff; 65]);
+        assert_ne!(
+            &op.random_fill(&cs).packed().paymasterAndData[52..117],
+            &[0; 65]
+        );
+        assert_eq!(
+            &build(op.clone()).packed().paymasterAndData[52..117],
+            &[0; 65]
+        );
+        let estimated = max.required_pre_verification_gas(&cs, 1, 0, None);
+        op.pre_verification_gas = Some(estimated);
+        op.paymaster_signature = Some(Bytes::from(vec![1; 65]));
+        let submitted = build(op);
+        assert!(estimated >= submitted.required_pre_verification_gas(&cs, 1, 0, None));
+    }
+
+    #[test]
+    fn maroo_verification_preserves_packed_signature_and_prefund() {
+        use alloy_primitives::bytes;
+        for version in [
+            EntryPointVersion::V0_7,
+            EntryPointVersion::V0_8,
+            EntryPointVersion::V0_9,
+        ] {
+            let cs = ChainSpec {
+                maroo_pcl_enabled: true,
+                ..Default::default()
+            };
+            let mut input = demo_user_op_optional_gas(None);
+            input.entry_point_version = version;
+            input.call_data = bytes!("8dd7712f");
+            input.paymaster = Some(Address::from([1; 20]));
+            input.paymaster_data = bytes!("22e325a297439656");
+            let pm_size = if version == EntryPointVersion::V0_9 {
+                input.paymaster_signature = Some(Bytes::from(vec![1; 65]));
+                127
+            } else {
+                60
+            };
+            let op = input
+                .clone()
+                .into_user_operation_builder(&cs, 63_000, 80_000, 40_000)
+                .build();
+            assert_eq!(input.max_fill(&cs).packed().paymasterAndData.len(), pm_size);
+            assert_eq!(
+                input.random_fill(&cs).packed().paymasterAndData.len(),
+                pm_size
+            );
+            let args = construct_verification_args(
+                Address::ZERO,
+                op,
+                &EstimateGasArgs {
+                    block_hash: B256::ZERO,
+                    min_gas: 0,
+                    max_gas: 100_000,
+                    allowed_error_pct: 10,
+                    is_continuation: false,
+                    constant_fee: U256::from(1_000_000_000_000u64),
+                },
+            );
+            assert_eq!(args.userOp.paymasterAndData.len(), pm_size);
+            let len = 484 + 32 + pm_size.next_multiple_of(32);
+            let quad = (len.div_ceil(32) + 16).pow(2) / 512;
+            let expected = if version == EntryPointVersion::V0_7 {
+                0
+            } else {
+                321_064 + 9 * len + 4 * quad
+            };
+            assert_eq!(args.marooPcl, cs.uses_maroo_pcl(version));
+            assert_eq!(args.prefundOverhead, U256::from(expected));
         }
     }
 
