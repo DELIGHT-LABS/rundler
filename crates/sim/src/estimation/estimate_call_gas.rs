@@ -78,7 +78,7 @@ pub trait CallGasEstimatorSpecialization: Send + Sync {
 
     /// Returns the input user operation, modified to have limits but zero for the call gas limits.
     /// The intent is that the modified operation should run its validation but do nothing during execution
-    fn get_op_with_no_call_gas(&self, op: Self::UO) -> Self::UO;
+    fn get_op_with_no_call_gas(&self, op: Self::UO) -> Result<Self::UO, GasEstimationError>;
 
     /// Returns the calldata for the `estimateCallGas` function of the proxy
     fn get_estimate_call_gas_calldata(
@@ -112,7 +112,7 @@ where
         self.specialization
             .add_proxy_to_overrides(*self.entry_point.address(), &mut state_override);
 
-        let callless_op = self.specialization.get_op_with_no_call_gas(op.clone());
+        let callless_op = self.specialization.get_op_with_no_call_gas(op.clone())?;
 
         if let Some(authorization_tuple) = op.authorization_tuple() {
             let eip7702_auth_address = authorization_tuple.address;
@@ -173,7 +173,7 @@ where
             .add_proxy_to_overrides(*self.entry_point.address(), &mut state_override);
 
         let call_gas_limit = op.call_gas_limit();
-        let callless_op = self.specialization.get_op_with_no_call_gas(op);
+        let callless_op = self.specialization.get_op_with_no_call_gas(op)?;
         let target_call_data = self
             .specialization
             .get_test_call_gas_calldata(callless_op.clone(), call_gas_limit);

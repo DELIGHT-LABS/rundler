@@ -2277,7 +2277,8 @@ mod tests {
         )
         .paymaster(Address::from([2; 20]), 80_000, 30_000, Bytes::new())
         .aggregator(address)
-        .build();
+        .try_build()
+        .unwrap();
         let balance = op
             .clone()
             .transform_for_aggregator(

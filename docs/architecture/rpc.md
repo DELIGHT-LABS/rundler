@@ -28,17 +28,15 @@ Methods defined by the [ERC-7769 spec](https://eips.ethereum.org/EIPS/eip-7769#r
 
 #### EntryPoint v0.9 paymaster signatures
 
-For `eth_estimateUserOperationGas` and `eth_sendUserOperation`, a separate
-`paymasterSignature` requires a nonzero `paymaster`, `paymasterData` ending
-in `0x22e325a297439656`, and a signature of 1 to 65,535 bytes. The pool applies
-the same checks to gRPC requests. Rundler preserves the caller's data and
-rejects a missing marker because appending it would change the signed hash.
+For `eth_estimateUserOperationGas` and `eth_sendUserOperation`,
+`paymasterSignature` requires a nonzero `paymaster`, `paymasterData`
+ending in `0x22e325a297439656`, and a signature of 1 to 65,535 bytes.
 
-When estimating, use a placeholder of the same length as the final signature.
-Rundler budgets for nonzero signature bytes in pre-verification gas and keeps
-the provided signature for validation. If there is no separate signature,
-omit `paymasterSignature`. A zero-length suffix already packed in the data
-remains part of the hash.
+Omit `paymasterSignature` when unused. For gas estimation, provide
+a placeholder of the same length as the final signature.
+
+In modular deployments, upgrade RPC, pool and builder together
+to preserve paymaster signatures across gRPC.
 
 ### `debug_` Namespace
 

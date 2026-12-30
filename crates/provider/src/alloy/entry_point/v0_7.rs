@@ -318,7 +318,8 @@ where
                     self.chain_spec.entry_point_address(self.ep_version),
                     Bytes::new(),
                 )
-                .build(),
+                .try_build()
+                .map_err(anyhow::Error::msg)?,
             );
         }
 
@@ -735,7 +736,7 @@ pub fn decode_ops_from_calldata(
 
                     UserOperationBuilder::from_packed(op, chain_spec, ep_version, maybe_auth)
                         .ok()
-                        .map(|uo| uo.build())
+                        .and_then(|uo| uo.try_build().ok())
                 })
                 .collect();
 
@@ -765,7 +766,7 @@ pub fn decode_ops_from_calldata(
                                 op, chain_spec, ep_version, maybe_auth,
                             )
                             .ok()
-                            .map(|uo| uo.build())
+                            .and_then(|uo| uo.try_build().ok())
                         })
                         .collect(),
                     aggregator: ops.aggregator,

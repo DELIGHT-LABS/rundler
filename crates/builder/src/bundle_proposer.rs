@@ -3252,7 +3252,8 @@ mod tests {
                             signature: Bytes::new(),
                         },
                     )
-                    .build();
+                    .try_build()
+                    .unwrap();
                     expected += op.bundle_gas_limit(&cs, None);
                     group.ops_with_simulations.push(OpWithSimulation {
                         op,

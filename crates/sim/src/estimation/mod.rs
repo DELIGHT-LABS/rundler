@@ -68,6 +68,9 @@ pub enum GasEstimationError {
     /// Unsupported signature aggregator
     #[error("unsupported signature aggregator: {0:?}")]
     UnsupportedAggregator(Address),
+    /// Invalid separate paymaster signature or accompanying paymaster fields
+    #[error("{0}")]
+    InvalidPaymasterSignature(&'static str),
     /// Error from provider
     #[error(transparent)]
     ProviderError(#[from] ProviderError),

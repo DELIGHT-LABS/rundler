@@ -877,7 +877,8 @@ mod tests {
             None,
         )
         .unwrap()
-        .build();
+        .try_build()
+        .unwrap();
         let op = UserOperationBuilder::from_uo(base, &cs)
             .paymaster(
                 Address::repeat_byte(3),
@@ -886,7 +887,8 @@ mod tests {
                 bytes!("aabb22e325a297439656"),
             )
             .paymaster_signature(bytes!("010203"))
-            .build();
+            .try_build()
+            .unwrap();
         let proto = UserOperation::from(&op);
         let decoded = UserOperationVariant::try_uo_from_proto(proto.clone(), &cs).unwrap();
         assert_eq!(decoded, UserOperationVariant::V0_7(op));

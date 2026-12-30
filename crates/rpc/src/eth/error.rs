@@ -566,6 +566,9 @@ impl From<GasEstimationError> for EthRpcError {
             GasEstimationError::UnsupportedAggregator(aggregator) => {
                 Self::UnsupportedAggregator(UnsupportedAggregatorData { aggregator })
             }
+            GasEstimationError::InvalidPaymasterSignature(message) => {
+                Self::InvalidParams(message.into())
+            }
             GasEstimationError::Other(error) => {
                 let context = error.to_string();
                 match error.downcast::<ProviderError>() {

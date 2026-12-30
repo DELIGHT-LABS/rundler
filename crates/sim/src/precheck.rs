@@ -1358,7 +1358,8 @@ mod tests {
 
             let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 0).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,
@@ -1377,7 +1378,8 @@ mod tests {
 
             let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 0).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let perms = UserOperationPermissions {
                 eip7702_disabled: true,
@@ -1397,7 +1399,8 @@ mod tests {
 
             let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, 9999, 0).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,
@@ -1416,7 +1419,8 @@ mod tests {
 
             let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, 0, 0).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,
@@ -1433,7 +1437,8 @@ mod tests {
 
             let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 5).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,
@@ -1456,7 +1461,8 @@ mod tests {
                     Bytes::default(),
                 )
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 0).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,
@@ -1482,7 +1488,8 @@ mod tests {
                     Bytes::default(),
                 )
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 0).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,
@@ -1505,7 +1512,8 @@ mod tests {
             let op = create_uo_builder(&cs, EntryPointVersion::V0_8)
                 .factory(EIP7702_FACTORY_MARKER, Bytes::default())
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 0).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,
@@ -1522,7 +1530,8 @@ mod tests {
 
             let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 5).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,
@@ -1541,7 +1550,8 @@ mod tests {
 
             let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 5).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,
@@ -1559,7 +1569,8 @@ mod tests {
             // Sign with private key 2, but sender is address of private key 1
             let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY_2, cs.id, 0).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,
@@ -1581,7 +1592,8 @@ mod tests {
 
             let op = create_uo_builder(&cs, EntryPointVersion::V0_7)
                 .authorization_tuple(create_signed_auth(TEST_PRIVATE_KEY, cs.id, 0).await)
-                .build();
+                .try_build()
+                .unwrap();
 
             let res = prechecker.check_eip7702_init(
                 &op,

@@ -98,11 +98,6 @@ where
             })
             .transpose()?;
 
-        let (block_hash, _) = provider
-            .get_latest_block_hash_and_number()
-            .await
-            .map_err(anyhow::Error::from)?;
-
         let mut full_op = op
             .clone()
             .into_user_operation_builder(
@@ -112,7 +107,8 @@ where
                 settings.max_paymaster_verification_gas,
             )
             .pre_verification_gas(0)
-            .build();
+            .try_build()
+            .map_err(GasEstimationError::InvalidPaymasterSignature)?;
         if let Some(agg) = agg {
             full_op = full_op.transform_for_aggregator(
                 &self.chain_spec,
@@ -122,7 +118,14 @@ where
             );
         }
 
-        let random_op = op.random_fill(&self.chain_spec);
+        let random_op = op
+            .random_fill(&self.chain_spec)
+            .map_err(GasEstimationError::InvalidPaymasterSignature)?;
+        let (block_hash, _) = provider
+            .get_latest_block_hash_and_number()
+            .await
+            .map_err(anyhow::Error::from)?;
+
         let da_gas_future = gas::estimate_da_gas_with_fees(
             &self.chain_spec,
             &self.entry_point,
@@ -164,29 +167,32 @@ where
         let paymaster_verification_gas_limit = paymaster_verification_gas_limit_result?;
         let call_gas_limit = call_gas_limit_result?;
 
-        // Calculate the final PVG now that we have all gas limits
-        let pre_verification_gas = if op.pre_verification_gas.is_some_and(|pvg| pvg != 0) {
-            op.pre_verification_gas.unwrap()
+        let (pre_verification_gas, calldata_floor) = if let Some(pvg) =
+            op.pre_verification_gas.filter(|&pvg| pvg != 0)
+        {
+            (pvg, None)
         } else {
             // TODO(bundle): assuming a bundle size of 1
             let bundle_size = 1;
-            let base_op = op.max_fill(&self.chain_spec);
-            if self.chain_spec.charge_gas_limit_via_pvg {
-                let op_with_limits = UserOperationBuilder::from_uo(base_op, &self.chain_spec)
+            let base_op = op
+                .max_fill(&self.chain_spec)
+                .map_err(GasEstimationError::InvalidPaymasterSignature)?;
+            // Use the fully filled calldata before substituting the estimated limits.
+            let floor = base_op.calldata_floor_gas_limit();
+            let pvg_op = if self.chain_spec.charge_gas_limit_via_pvg {
+                UserOperationBuilder::from_uo(base_op, &self.chain_spec)
                     .verification_gas_limit(verification_gas_limit)
                     .paymaster_verification_gas_limit(paymaster_verification_gas_limit)
                     .call_gas_limit(call_gas_limit)
                     .paymaster_post_op_gas_limit(op.paymaster_post_op_gas_limit.unwrap_or(0))
-                    .build();
-                op_with_limits.required_pre_verification_gas(
-                    &self.chain_spec,
-                    bundle_size,
-                    da_gas,
-                    None,
-                )
+                    .try_build()
+                    .map_err(GasEstimationError::InvalidPaymasterSignature)?
             } else {
-                base_op.required_pre_verification_gas(&self.chain_spec, bundle_size, da_gas, None)
-            }
+                base_op
+            };
+            let pvg =
+                pvg_op.required_pre_verification_gas(&self.chain_spec, bundle_size, da_gas, None);
+            (pvg, Some(floor))
         };
 
         // check the total gas limit
@@ -195,7 +201,8 @@ where
             .call_gas_limit(call_gas_limit)
             .verification_gas_limit(verification_gas_limit)
             .paymaster_verification_gas_limit(paymaster_verification_gas_limit)
-            .build();
+            .try_build()
+            .map_err(GasEstimationError::InvalidPaymasterSignature)?;
 
         // require that this can fit in a bundle of size 1
         let gas_limit = op_with_gas.bundle_computation_gas_limit(&self.chain_spec, Some(1));
@@ -211,18 +218,17 @@ where
             ));
         }
 
-        // if pvg was originally provided, use it, otherwise calculate it using the gas limits from above
-        let pre_verification_gas = if op.pre_verification_gas.is_some_and(|pvg| pvg != 0) {
-            pre_verification_gas
-        } else {
+        let pre_verification_gas = if let Some(floor) = calldata_floor {
             rundler_types::increase_required_pvg_with_calldata_floor_gas(
                 &op_with_gas,
                 pre_verification_gas - da_gas,
                 da_gas,
-                op.max_fill(&self.chain_spec).calldata_floor_gas_limit(),
+                floor,
                 self.settings
                     .verification_gas_limit_efficiency_reject_threshold,
             )
+        } else {
+            pre_verification_gas
         };
 
         Ok(GasEstimate {
@@ -508,14 +514,15 @@ impl CallGasEstimatorSpecialization for CallGasEstimatorSpecializationV07 {
         );
     }
 
-    fn get_op_with_no_call_gas(&self, op: Self::UO) -> Self::UO {
+    fn get_op_with_no_call_gas(&self, op: Self::UO) -> Result<Self::UO, GasEstimationError> {
         // Don't clear the paymaster as verification may check that the paymaster is
         // some expected address. The modified entry point simulations will skip running
         // postOp, so the paymaster will not be called beyond its validation function.
         UserOperationBuilder::from_uo(op, &self.chain_spec)
             .call_gas_limit(0)
             .max_fee_per_gas(0)
-            .build()
+            .try_build()
+            .map_err(GasEstimationError::InvalidPaymasterSignature)
     }
 
     fn get_estimate_call_gas_calldata(
@@ -808,6 +815,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn estimation_rejects_invalid_paymaster_signature() {
+        let (entry, provider) = create_base_config();
+        let (estimator, _) = create_estimator(entry, provider);
+        let mut op = demo_user_op_optional_gas(None);
+        op.entry_point_version = EntryPointVersion::V0_9;
+        op.paymaster = Some(Address::repeat_byte(1));
+        op.paymaster_signature = Some(Bytes::from(vec![1; 65]));
+
+        let err = estimator
+            .estimate_op_gas(op, StateOverride::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GasEstimationError::InvalidPaymasterSignature(_)
+        ));
+    }
+
+    #[test]
+    fn dummy_fill_rejects_invalid_separate_signature_before_replacing_data() {
+        use alloy_primitives::bytes;
+
+        let cs = ChainSpec::default();
+        let mut op = demo_user_op_optional_gas(None);
+        op.entry_point_version = EntryPointVersion::V0_9;
+        let paymaster = Some(Address::repeat_byte(1));
+        let magic = bytes!("22e325a297439656");
+        for (address, data, len) in [
+            (None, magic.clone(), 1),
+            (paymaster, bytes!("cafe"), 1),
+            (paymaster, bytes!("0000000000000000"), 1),
+            (paymaster, magic.clone(), 0),
+            (paymaster, magic, 65_536),
+        ] {
+            op.paymaster = address;
+            op.paymaster_data = data;
+            op.paymaster_signature = Some(vec![1; len].into());
+            assert!(op.max_fill(&cs).is_err());
+            assert!(op.random_fill(&cs).is_err());
+        }
+    }
+
     #[test]
     fn paymaster_signature_dummy_fill_covers_submission_pvg() {
         use alloy_primitives::bytes;
@@ -830,12 +880,13 @@ mod tests {
         let build = |input: UserOperationOptionalGas| {
             input
                 .into_user_operation_builder(&cs, 100_000, 100_000, 80_000)
-                .build()
+                .try_build()
+                .unwrap()
         };
-        let max = op.max_fill(&cs);
+        let max = op.max_fill(&cs).unwrap();
         assert_eq!(&max.packed().paymasterAndData[52..117], &[0xff; 65]);
         assert_ne!(
-            &op.random_fill(&cs).packed().paymasterAndData[52..117],
+            &op.random_fill(&cs).unwrap().packed().paymasterAndData[52..117],
             &[0; 65]
         );
         assert_eq!(
@@ -875,10 +926,19 @@ mod tests {
             let op = input
                 .clone()
                 .into_user_operation_builder(&cs, 63_000, 80_000, 40_000)
-                .build();
-            assert_eq!(input.max_fill(&cs).packed().paymasterAndData.len(), pm_size);
+                .try_build()
+                .unwrap();
             assert_eq!(
-                input.random_fill(&cs).packed().paymasterAndData.len(),
+                input.max_fill(&cs).unwrap().packed().paymasterAndData.len(),
+                pm_size
+            );
+            assert_eq!(
+                input
+                    .random_fill(&cs)
+                    .unwrap()
+                    .packed()
+                    .paymasterAndData
+                    .len(),
                 pm_size
             );
             let args = construct_verification_args(
@@ -989,8 +1049,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn test_return_provided_limits() {
+    fn estimator_with_successful_call() -> GasEstimatorWithMocks {
         let (mut entry, mut provider) = create_base_config();
 
         provider
@@ -1013,8 +1072,40 @@ mod tests {
                 }))
             });
 
-        let (estimator, _) = create_estimator(entry, provider);
+        create_estimator(entry, provider).0
+    }
 
+    #[tokio::test]
+    async fn automatic_pvg_uses_max_filled_calldata_floor() {
+        let mut estimator = estimator_with_successful_call();
+        estimator.chain_spec.eip7623_enabled = true;
+        let mut op = demo_user_op_optional_gas(None);
+        op.call_data = vec![1; 4096].into();
+        op.call_gas_limit = Some(10_000);
+        op.verification_gas_limit = Some(10_000);
+
+        let floor = op
+            .max_fill(&estimator.chain_spec)
+            .unwrap()
+            .calldata_floor_gas_limit();
+        // The floor accounts for 10% of call gas and 50% of verification gas.
+        for (input, expected) in [
+            (None, floor - 6_000),
+            (Some(0), floor - 6_000),
+            (Some(10_000), 10_000),
+        ] {
+            op.pre_verification_gas = input;
+            let estimate = estimator
+                .estimate_op_gas(op.clone(), StateOverride::default())
+                .await
+                .unwrap();
+            assert_eq!(estimate.pre_verification_gas, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_return_provided_limits() {
+        let estimator = estimator_with_successful_call();
         let mut optional_op = demo_user_op_optional_gas(Some(10000));
         optional_op.call_gas_limit = Some(10000);
         optional_op.verification_gas_limit = Some(10000);

@@ -491,7 +491,8 @@ mod tests {
                 assert_eq!(full.packed().paymasterAndData.len(), 62 + len);
                 assert_eq!(
                     op.into_user_operation_builder(&cs, 100_000, 100_000, 0)
-                        .build()
+                        .try_build()
+                        .unwrap()
                         .packed(),
                     full.packed()
                 );
@@ -518,7 +519,11 @@ mod tests {
         // The header, two-byte signature length and magic occupy 62 bytes.
         for len in [2, 3, 65] {
             op.paymaster_signature = Some(Bytes::from(vec![1; len]));
-            let full = op.clone().into_user_operation_builder(&cs, 1, 1, 1).build();
+            let full = op
+                .clone()
+                .into_user_operation_builder(&cs, 1, 1, 1)
+                .try_build()
+                .unwrap();
             assert_eq!(op.abi_encoded_size(), full.abi_encoded_size());
         }
     }

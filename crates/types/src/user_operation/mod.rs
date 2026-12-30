@@ -1149,7 +1149,8 @@ mod tests {
                         20_001,
                         Bytes::from(vec![2; 12]),
                     )
-                    .build();
+                    .try_build()
+                    .unwrap();
                     assert_maroo_gas(&op, &cs, len, 140_001, 20_001);
                     let mut charged = cs.clone();
                     charged.charge_gas_limit_via_pvg = true;
@@ -1158,7 +1159,9 @@ mod tests {
                         op.required_pre_verification_gas(&charged, 1, 0, None) - base,
                         op.bundle_gas_limit_without_pvg()
                     );
-                    let standard = PackedBuilder::from_uo(op, &ChainSpec::default()).build();
+                    let standard = PackedBuilder::from_uo(op, &ChainSpec::default())
+                        .try_build()
+                        .unwrap();
                     assert_eq!(standard.max_gas_cost(), U256::from(140_001 + call) << 115);
                 }
             }
@@ -1201,7 +1204,8 @@ mod tests {
             },
         )
         .paymaster(Address::from([2; 20]), 400, 500, Bytes::new())
-        .build();
+        .try_build()
+        .unwrap();
 
         // pre_op = pvg(300) + verification(200) + paymaster_verification(400)
         // execution = call(100) + paymaster_post_op(500)
