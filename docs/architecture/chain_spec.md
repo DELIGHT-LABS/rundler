@@ -40,33 +40,14 @@ See the files [here](../../bin/rundler/chain_specs/) for a list of hardcoded cha
 
 ### Maroo EntryPoint gas
 
-Set `maroo_pcl_enabled = true` only for networks running the INTERNAL-15 B-1
-EntryPoints (v0.6, v0.8 and v0.9). The [Maroo testnet file](../../bin/rundler/chain_specs/maroo_testnet.toml)
-enables it. The default is false and v0.7 always uses the standard rules.
-Use the same chain spec for the RPC, pool and builder processes.
+Set `maroo_pcl_enabled = true` (or `CHAIN_MAROO_PCL_ENABLED=true`)
+to enable Maroo PCL gas and prefund rules for EntryPoint v0.6, v0.8
+and v0.9. The default is false. See the [Maroo testnet spec](../../bin/rundler/chain_specs/maroo_testnet.toml).
 
-The flag adjusts prefund and bundle gas for the PCL wrapper. Empty calls keep
-the standard prefund but still need enough bundle gas for the post-execution
-guard. For v0.8 and v0.9, simulation overrides use B-1 prefund and call the
-account directly. They enforce the 2,048-byte paymaster context limit (AA33
-on v0.8 and AA35 on v0.9). The builder calls the deployed EntryPoint for
-every Maroo bundle, including a single operation with empty calldata.
-A successful bundle call can still contain a reverted user operation.
-Leave `entryPoints[].builders[].proxy` unset in the builder JSON configuration
-for these EntryPoints. The Maroo kernel requires
-the transaction to target the EntryPoint directly for PCL authorization.
-The builder rejects incompatible proxy settings at startup.
+Use the same chain spec for RPC, pool and builder.
+Leave `entryPoints[].builders[].proxy` unset because PCL requires
+transactions to target the EntryPoint directly.
 
-On v0.6, validation uses the deployed EntryPoint. The pool skips the optional
-execution efficiency measurement for non-empty calls because the deployed
-`simulateHandleOp` cannot obtain PCL authorization.
-
-During verification gas estimation the helper prices each guess using
-the B-1 prefund, including the v0.6 paymaster multiplier. On packed versions
-the paymaster postOp limit is preserved throughout the search. When
-`charge_gas_limit_via_pvg` is enabled it is counted once in the packed
-operation's gas allowance. In modular deployments upgrade the RPC, pool
-and builder together to preserve the separate v0.9 paymaster signature.
-
-Run the helper and simulation tests for all four versions with `make test-solidity`.
-The unit workflow also runs this target.
+On v0.6, the pool skips the execution gas efficiency check for
+non-empty `callData` due to PCL authorization restrictions.
+Consider limiting `callGasLimit` or request rates at the RPC gateway.

@@ -1,10 +1,10 @@
 # maroo testnet node
 #
-# Derived from `eth_chainId` = 0x40000 (450815).
+# EVM chain ID (`eth_chainId` = 0x3e9005).
 base = "ethereum"
 
 name = "maroo testnet"
-id = 450815
+id = 4100101
 
 # Local dev nodes typically don't use Flashbots/bloxroute.
 flashbots_enabled = false

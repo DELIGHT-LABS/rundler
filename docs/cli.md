@@ -64,6 +64,7 @@ See [chain spec](./architecture/chain_spec.md) for a detailed description of cha
   - env: _PRE_VERIFICATION_GAS_ACCEPT_PERCENT_
 - `--execution_gas_limit_efficiency_reject_threshold`: The ratio of execution gas used to gas limit under which to reject UOs upon entry to the mempool (default: `0.0` disabled)
   - env: _EXECUTION_GAS_LIMIT_EFFICIENCY_REJECT_THRESHOLD_
+  - Maroo v0.6 skips this check for non-empty `callData` and logs a startup warning when the threshold is positive. See [Maroo EntryPoint gas](architecture/chain_spec.md#maroo-entrypoint-gas).
 - `--verification_gas_limit_efficiency_reject_threshold`: The ratio of verification gas used to gas limit under which to reject UOs upon entry to the mempool (default: `0.0` disabled)
   - env: _VERIFICATION_GAS_LIMIT_EFFICIENCY_REJECT_THRESHOLD_
 - `--verification_gas_allowed_error_pct`: The allowed error percentage during verification gas estimation. (default: 15)

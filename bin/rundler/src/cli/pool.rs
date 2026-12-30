@@ -202,6 +202,17 @@ impl PoolArgs {
         let da_gas_tracking_enabled =
             super::lint_da_gas_tracking(common.da_gas_tracking_enabled, &chain_spec);
 
+        if should_warn_maroo_v06_efficiency(
+            &chain_spec,
+            &common.enabled_entry_points,
+            common.execution_gas_limit_efficiency_reject_threshold,
+        ) {
+            tracing::warn!(
+                threshold = common.execution_gas_limit_efficiency_reject_threshold,
+                "Maroo EntryPoint v0.6 skips the execution gas efficiency check for non-empty callData because simulateHandleOp lacks PCL authorization"
+            );
+        }
+
         let pool_config_base = PoolConfig {
             // update per entry point
             entry_point: Address::ZERO,
@@ -256,6 +267,16 @@ impl PoolArgs {
     }
 }
 
+fn should_warn_maroo_v06_efficiency(
+    chain_spec: &ChainSpec,
+    enabled_entry_points: &[EntryPointVersion],
+    threshold: f64,
+) -> bool {
+    threshold > 0.0
+        && chain_spec.uses_maroo_pcl(EntryPointVersion::V0_6)
+        && enabled_entry_points.contains(&EntryPointVersion::V0_6)
+}
+
 /// CLI options for the Pool server standalone
 #[derive(Args, Debug)]
 pub struct PoolCliArgs {
@@ -297,4 +318,30 @@ pub async fn spawn_tasks<T: TaskSpawnerExt + 'static>(
     .await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn efficiency_warning_requires_maroo_v06_and_positive_threshold() {
+        let maroo = ChainSpec {
+            maroo_pcl_enabled: true,
+            ..Default::default()
+        };
+        let both = [EntryPointVersion::V0_6, EntryPointVersion::V0_9];
+        assert!(should_warn_maroo_v06_efficiency(&maroo, &both, 0.25));
+        assert!(!should_warn_maroo_v06_efficiency(&maroo, &both, 0.0));
+        assert!(!should_warn_maroo_v06_efficiency(
+            &maroo,
+            &[EntryPointVersion::V0_9],
+            0.25,
+        ));
+        assert!(!should_warn_maroo_v06_efficiency(
+            &ChainSpec::default(),
+            &both,
+            0.25,
+        ));
+    }
 }
