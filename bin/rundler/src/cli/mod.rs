@@ -454,10 +454,9 @@ pub struct CommonArgs {
         long = "max_gas_estimation_rounds",
         name = "max_gas_estimation_rounds",
         env = "MAX_GAS_ESTIMATION_ROUNDS",
-        default_value = "3",
         global = true
     )]
-    pub max_gas_estimation_rounds: u32,
+    pub max_gas_estimation_rounds: Option<u32>,
 
     #[arg(
         long = "mempool_config_path",
@@ -648,7 +647,10 @@ impl TryFromWithSpec<&CommonArgs> for EstimationSettings {
                 .verification_gas_limit_efficiency_reject_threshold,
             verification_gas_allowed_error_pct: value.verification_gas_allowed_error_pct,
             call_gas_allowed_error_pct: value.call_gas_allowed_error_pct,
-            max_gas_estimation_rounds: value.max_gas_estimation_rounds,
+            // Maroo needs a separate trace per guess instead of a Solidity search.
+            max_gas_estimation_rounds: value
+                .max_gas_estimation_rounds
+                .unwrap_or(if chain_spec.maroo_pcl_enabled { 16 } else { 3 }),
         })
     }
 }

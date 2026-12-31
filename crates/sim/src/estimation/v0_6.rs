@@ -42,6 +42,7 @@ use super::{
     CallGasEstimator, CallGasEstimatorImpl, CallGasEstimatorSpecialization, GasEstimationError,
     Metrics, Settings, VerificationGasEstimator,
     estimate_verification_gas::VerificationGasEstimatorSpecialization,
+    maroo::Simulation as MarooSimulation,
 };
 use crate::{
     GasEstimator as GasEstimatorTrait, VerificationGasEstimatorImpl,
@@ -128,7 +129,22 @@ where
 
         let verification_future =
             self.estimate_verification_gas(&op, &full_op, block_hash, state_override.clone());
-        let call_future = self.estimate_call_gas(&op, full_op.clone(), block_hash, state_override);
+        let maroo = MarooSimulation::for_op(
+            &self.provider,
+            block_hash,
+            self.settings,
+            &self.chain_spec,
+            &self.entry_point,
+            &full_op,
+            &state_override,
+        );
+        let call_future = self.estimate_call_gas(
+            &op,
+            full_op.clone(),
+            block_hash,
+            state_override,
+            maroo.as_ref(),
+        );
 
         // Not try_join! because then the output is nondeterministic if both
         // verification and call estimation fail.
@@ -196,6 +212,17 @@ where
                     .verification_gas_limit_efficiency_reject_threshold,
             )
         };
+
+        if let Some(maroo) = maroo {
+            let final_op = if op_with_gas.pre_verification_gas() == pre_verification_gas {
+                op_with_gas
+            } else {
+                UserOperationBuilder::from_uo(op_with_gas, &self.chain_spec)
+                    .pre_verification_gas(pre_verification_gas)
+                    .build()
+            };
+            maroo.verify::<E>(final_op.into()).await?;
+        }
 
         Ok(GasEstimate {
             pre_verification_gas,
@@ -346,8 +373,14 @@ where
         full_op: UserOperation,
         block_hash: B256,
         state_override: StateOverride,
+        maroo: Option<&MarooSimulation<'_, P>>,
     ) -> Result<u128, GasEstimationError> {
         let _timer = CustomTimerGuard::new(self.metrics.cgl_estimate_ms.clone());
+        if let Some(maroo) = maroo {
+            return maroo
+                .estimate::<E>(full_op.into(), optional_op.call_gas_limit)
+                .await;
+        }
         // if set and non-zero, don't estimate
         if let Some(cl) = optional_op.call_gas_limit
             && cl != 0
@@ -995,7 +1028,13 @@ mod tests {
         let optional_op = demo_user_op_optional_gas(None);
         let user_op = demo_user_op();
         let estimation = estimator
-            .estimate_call_gas(&optional_op, user_op, B256::ZERO, StateOverride::default())
+            .estimate_call_gas(
+                &optional_op,
+                user_op,
+                B256::ZERO,
+                StateOverride::default(),
+                None,
+            )
             .await
             .unwrap();
 

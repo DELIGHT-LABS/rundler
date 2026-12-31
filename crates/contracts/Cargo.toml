@@ -15,5 +15,6 @@ alloy-sol-types.workspace = true
 const-hex.workspace = true
 
 [build-dependencies]
+alloy-primitives.workspace = true
 serde_json.workspace = true
 

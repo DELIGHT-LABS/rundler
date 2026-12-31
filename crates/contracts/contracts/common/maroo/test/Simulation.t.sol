@@ -1,32 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0
 pragma solidity ^0.8.28;
 
-import {MarooEntryPointSimulations} from "rundler/MarooEntryPointSimulations.sol";
-import {MarooSimulationBase} from "maroo/MarooSimulationBase.sol";
+import {IEntryPointSimulations} from "@account-abstraction/interfaces/IEntryPointSimulations.sol";
 import {PackedUserOperation} from "@account-abstraction/interfaces/PackedUserOperation.sol";
 import {IEntryPoint} from "@account-abstraction/interfaces/IEntryPoint.sol";
 import {IAccountExecute} from "@account-abstraction/interfaces/IAccountExecute.sol";
 
 interface Vm {
-    function prank(address caller, address origin) external;
     function expectRevert(bytes calldata data) external;
-    function getDeployedCode(string calldata artifact) external view returns (bytes memory);
+    function readFile(string calldata path) external view returns (string memory);
+    function parseBytes(string calldata value) external pure returns (bytes memory);
     function etch(address target, bytes calldata code) external;
 }
 
 abstract contract SimulationTest {
     Vm private constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-    MarooEntryPointSimulations private constant ep = MarooEntryPointSimulations(payable(address(0x4337)));
+    IEntryPointSimulations private constant ep = IEntryPointSimulations(payable(address(0x4337)));
     uint256 private maxCost;
-    bool private executed;
     uint256 private contextLength;
     uint256 private missingFunds;
     bool private fundAccount;
 
-    function setUp() public {
-        bytes memory code = vm.getDeployedCode("MarooEntryPointSimulations.sol:MarooEntryPointSimulations");
-        require(code.length <= 24576);
-        vm.etch(address(ep), code);
+    constructor(string memory version) {
+        string memory path = string.concat("../bytecode/entrypoint/maroo_", version, "_deployed.txt");
+        vm.etch(address(ep), vm.parseBytes(vm.readFile(path)));
     }
 
     function _op() private view returns (PackedUserOperation memory op) {
@@ -34,7 +31,7 @@ abstract contract SimulationTest {
         op.accountGasLimits = bytes32((uint256(500_000) << 128) | 100_000);
         op.preVerificationGas = 50_000;
         op.gasFees = bytes32((uint256(3) << 128) | 3);
-        op.callData = abi.encodeCall(this.execute, ());
+        op.callData = hex"01020304";
     }
 
     function validateUserOp(PackedUserOperation calldata, bytes32, uint256 missing) external returns (uint256) {
@@ -49,11 +46,6 @@ abstract contract SimulationTest {
     {
         maxCost = cost;
         return (new bytes(contextLength), 0);
-    }
-
-    function execute() external {
-        require(msg.sender == address(ep));
-        executed = true;
     }
 
     function testEmptyAndNonEmptyPrefund() public {
@@ -136,35 +128,5 @@ abstract contract SimulationTest {
         ep.depositTo{value: extra}(address(this));
         require(ep.simulateValidation(op).returnInfo.prefund == base + extra);
         require(maxCost == base + extra);
-    }
-
-    function testBundleRequiresRealEntryPoint() public {
-        PackedUserOperation[] memory ops = new PackedUserOperation[](1);
-        ops[0] = _op();
-        ep.depositTo{value: 3_000_000}(address(this));
-        vm.expectRevert(abi.encodeWithSelector(MarooSimulationBase.BundleRequiresRealEntryPoint.selector));
-        vm.prank(address(0x1234), address(0x1234));
-        ep.handleOps(ops, payable(address(0x1234)));
-    }
-
-    function testSimulateHandleOp() public {
-        _checkExecution(false);
-    }
-
-    function testSimulateHandleOpNoPostOp() public {
-        _checkExecution(true);
-    }
-
-    function _checkExecution(bool skipPostOp) private {
-        PackedUserOperation memory op = _op();
-        ep.depositTo{value: 3_000_000}(address(this));
-        // No PCL precompile is installed. A wrapper would fail before execute().
-        vm.prank(address(0x1234), address(0x1234));
-        if (skipPostOp) {
-            ep.simulateHandleOpNoPostOp(op, address(0), "");
-        } else {
-            ep.simulateHandleOp(op, address(0), "");
-        }
-        require(executed);
     }
 }

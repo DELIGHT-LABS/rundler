@@ -83,6 +83,9 @@ sol!(
         uint48 withdrawTime;
     }
 
+    /// Inner execution error carried by PostOpRevertReason.
+    error PostOpReverted(bytes returnData);
+
     #[allow(missing_docs)]
     #[sol(rpc)]
     #[derive(Default, Debug, PartialEq, Eq)]

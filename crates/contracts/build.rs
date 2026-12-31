@@ -11,8 +11,9 @@
 // You should have received a copy of the GNU General Public License along with Rundler.
 // If not, see https://www.gnu.org/licenses/.
 
-use std::{error, fs, io::ErrorKind, process::Command};
+use std::{env, error, fs, io::ErrorKind, path::Path, process::Command};
 
+use alloy_primitives::{Bytes, b256, keccak256};
 use serde_json::Value;
 
 macro_rules! write_deployed_bytecode {
@@ -56,8 +57,8 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         println!("cargo:rerun-if-changed=contracts/{project}/src");
         println!("cargo:rerun-if-changed=contracts/{project}/foundry.toml");
     }
-    println!("cargo:rerun-if-changed=contracts/common/maroo/MarooSimulationBase.sol");
     println!("cargo:rerun-if-changed=contracts/bytecode");
+    load_maroo_simulations()?;
     generate_v0_6_bindings()?;
     generate_v0_7_bindings()?;
     generate_v0_8_bindings()?;
@@ -102,7 +103,6 @@ fn generate_v0_8_bindings() -> Result<(), Box<dyn error::Error>> {
     )?;
 
     write_deployed_bytecode!("v0_8", EntryPointSimulations);
-    write_deployed_bytecode!("v0_8", MarooEntryPointSimulations);
 
     Ok(())
 }
@@ -115,8 +115,30 @@ fn generate_v0_9_bindings() -> Result<(), Box<dyn error::Error>> {
     )?;
 
     write_deployed_bytecode!("v0_9", EntryPointSimulations);
-    write_deployed_bytecode!("v0_9", MarooEntryPointSimulations);
 
+    Ok(())
+}
+
+fn load_maroo_simulations() -> Result<(), Box<dyn error::Error>> {
+    let out = env::var("OUT_DIR")?;
+    for (version, expected) in [
+        (
+            "v0_8",
+            b256!("f1b1055e3e529703adfdee9eb7cf6d0d79fc7cc1000f28763852194449468081"),
+        ),
+        (
+            "v0_9",
+            b256!("1b996a9f25b78c6f76e291812e4c89a6081d74fc3c562077a0f0bf62aaa9a5e9"),
+        ),
+    ] {
+        let path = format!("contracts/bytecode/entrypoint/maroo_{version}_deployed.txt");
+        let code: Bytes = fs::read_to_string(path)?.parse()?;
+        let hash = keccak256(&code);
+        if hash != expected {
+            return Err(format!("Maroo {version} simulation runtime hash {hash} differs from kernel allowlist {expected}").into());
+        }
+        fs::write(Path::new(&out).join(format!("maroo_{version}")), code)?;
+    }
     Ok(())
 }
 

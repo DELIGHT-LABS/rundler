@@ -720,11 +720,34 @@ Paymasters should ensure that they have at least this value available in order f
 
 ### `callGasLimit` Estimation
 
-`callGasLimit` estimation is similar to `verificationGasLimit` estimation in that it also uses a binary search. The majority of the binary search, however, is performed in Solidity to limit network calls. Call gas is always estimated with zero gas fees.
+`callGasLimit` estimation is similar to `verificationGasLimit` estimation in that it also uses a binary search. The majority of the binary search, however, is performed in Solidity to limit network calls. The default estimator probes with zero gas fees.
 
 This scheme requires the use of a spoofed entry point contract via `eth_call` state overrides. The original entry point contract is moved and a proxy is loaded in its place. This allows us to write additional logic to support gas estimation into the entry point contract.
 
 More information on gas estimation can be found [here](https://www.alchemy.com/blog/erc-4337-gas-estimation).
+
+#### Maroo PCL
+
+With [Maroo PCL enabled](chain_spec.md#maroo-entrypoint-gas), Rundler traces
+`simulateHandleOp` directly at the EntryPoint.
+v0.6 uses the deployed code. v0.8 and v0.9 use the
+[pinned simulation runtimes](../developing.md#maroo-simulation-contracts)
+for both validation and execution.
+The node must support PCL simulation and `debug_traceCall` with state overrides
+and `callTracer` with logs. Missing execution evidence fails estimation.
+
+Rundler reduces the initial probe on EntryPoint `AA95` if the node caps trace gas.
+It tests the account call's gas usage plus a buffer and searches higher
+limits if needed. Empty `callData` skips the sender call and defaults to the
+minimum call limit. The EntryPoint reserves PCL gas separately. Search probes
+set the maximum fee to zero. The final trace uses the returned limits and
+the caller's fees, so the account or paymaster must cover the prefund.
+A supplied nonzero call limit also goes through this check. For v0.8 and v0.9,
+provide `paymasterPostOpGasLimit` when the paymaster returns a nonempty context.
+Omitting it gives `postOp` zero gas. A failed `postOp` can only be disregarded
+during a zero-fee probe with confirmed account and PCL success. The final
+trace requires `postOp` to succeed. The builder still validates the complete
+signed bundle via `handleOps`.
 
 ### State Overrides
 

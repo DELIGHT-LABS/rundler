@@ -42,6 +42,7 @@ use tracing::instrument;
 use super::{
     GasEstimationError, Metrics, Settings,
     estimate_verification_gas::{EstimateGasArgs, VerificationGasEstimatorSpecialization},
+    maroo::Simulation as MarooSimulation,
 };
 use crate::{
     CallGasEstimator, CallGasEstimatorImpl, CallGasEstimatorSpecialization, MIN_CALL_GAS_LIMIT,
@@ -146,8 +147,22 @@ where
             block_hash,
             state_override.clone(),
         );
-        let call_gas_future =
-            self.estimate_call_gas(&op, full_op.clone(), block_hash, state_override);
+        let maroo = MarooSimulation::for_op(
+            &self.provider,
+            block_hash,
+            self.settings,
+            &self.chain_spec,
+            &self.entry_point,
+            &full_op,
+            &state_override,
+        );
+        let call_gas_future = self.estimate_call_gas(
+            &op,
+            full_op.clone(),
+            block_hash,
+            state_override,
+            maroo.as_ref(),
+        );
 
         // Not try_join! because then the output is nondeterministic if multiple calls fail.
         let (
@@ -230,6 +245,18 @@ where
         } else {
             pre_verification_gas
         };
+
+        if let Some(maroo) = maroo {
+            let final_op = if op_with_gas.pre_verification_gas() == pre_verification_gas {
+                op_with_gas
+            } else {
+                UserOperationBuilder::from_uo(op_with_gas, &self.chain_spec)
+                    .pre_verification_gas(pre_verification_gas)
+                    .try_build()
+                    .map_err(GasEstimationError::InvalidPaymasterSignature)?
+            };
+            maroo.verify::<E>(final_op.into()).await?;
+        }
 
         Ok(GasEstimate {
             pre_verification_gas,
@@ -449,8 +476,14 @@ where
         full_op: UserOperation,
         block_hash: B256,
         state_override: StateOverride,
+        maroo: Option<&MarooSimulation<'_, P>>,
     ) -> Result<u128, GasEstimationError> {
         let _timer = CustomTimerGuard::new(self.metrics.cgl_estimate_ms.clone());
+        if let Some(maroo) = maroo {
+            return maroo
+                .estimate::<E>(full_op.into(), optional_op.call_gas_limit)
+                .await;
+        }
         // if set and non-zero, don't estimate
         if let Some(cl) = optional_op.call_gas_limit
             && cl != 0
@@ -766,7 +799,13 @@ mod tests {
         entry: MockEntryPointV0_7,
         provider: MockEvmProvider,
     ) -> (GasEstimatorWithMocks, Settings) {
-        let settings = Settings {
+        let settings = test_settings();
+        let estimator = create_custom_estimator(ChainSpec::default(), provider, entry, settings);
+        (estimator, settings)
+    }
+
+    fn test_settings() -> Settings {
+        Settings {
             max_verification_gas: TEST_MAX_GAS_LIMITS,
             max_bundle_execution_gas: TEST_MAX_GAS_LIMITS,
             max_gas_estimation_gas: TEST_MAX_GAS_LIMITS.try_into().unwrap(),
@@ -777,9 +816,7 @@ mod tests {
             verification_gas_allowed_error_pct: 15,
             call_gas_allowed_error_pct: 15,
             max_gas_estimation_rounds: 3,
-        };
-        let estimator = create_custom_estimator(ChainSpec::default(), provider, entry, settings);
-        (estimator, settings)
+        }
     }
 
     fn demo_user_op_optional_gas(pvg: Option<u128>) -> UserOperationOptionalGas {
@@ -806,6 +843,80 @@ mod tests {
             paymaster_signature: None,
 
             entry_point_version: EntryPointVersion::V0_7,
+        }
+    }
+
+    #[tokio::test]
+    async fn maroo_probe_budget_and_final_verification() {
+        use alloy_primitives::bytes;
+        use rundler_contracts::v0_7::IEntryPointSimulations::simulateHandleOpCall;
+        use rundler_provider::GethTrace;
+
+        use crate::estimation::{CALL_GAS_BUFFER_VALUE, maroo};
+
+        for (supplied, required, rounds, calls) in [
+            (None, 20_000, 2, 3),         // measure, confirm, verify outside the budget
+            (None, 60_000, 3, 3),         // fails before convergence
+            (Some(10_000), 20_000, 0, 1), // only the final check
+        ] {
+            let chain = ChainSpec {
+                maroo_pcl_enabled: true,
+                ..Default::default()
+            };
+            let (entry, mut provider) = create_base_config();
+            provider
+                .expect_get_latest_block_hash_and_number()
+                .returning(|| Ok((B256::ZERO, 0)));
+            let mut op = demo_user_op_optional_gas(Some(45_000));
+            op.entry_point_version = EntryPointVersion::V0_9;
+            op.sender = Address::repeat_byte(1);
+            op.call_data = bytes!("01");
+            op.verification_gas_limit = Some(100_000);
+            op.call_gas_limit = supplied;
+            op.max_fee_per_gas = Some(3);
+            let root = maroo::successful_trace(chain.entry_point_address_v0_9, op.sender);
+            let mut count = 0;
+            provider
+                .expect_debug_trace_call()
+                .times(calls)
+                .returning(move |tx, _, _| {
+                    count += 1;
+                    let call = simulateHandleOpCall::abi_decode(tx.input.input().unwrap()).unwrap();
+                    let gas =
+                        u128::from_be_bytes(call.op.accountGasLimits[16..].try_into().unwrap());
+                    let final_check = count == calls && required == 20_000;
+                    assert_eq!(
+                        call.op.preVerificationGas,
+                        U256::from(if final_check { 45_000 } else { 0 })
+                    );
+                    assert_eq!(call.op.gasFees[31], if final_check { 3 } else { 0 });
+                    let mut frame = root.clone();
+                    if gas < required {
+                        frame.calls[0].calls[0].error = Some("out of gas".into());
+                    }
+                    Ok(GethTrace::CallTracer(frame))
+                });
+            let settings = Settings {
+                max_gas_estimation_rounds: rounds,
+                ..test_settings()
+            };
+            let estimator = create_custom_estimator(chain, provider, entry, settings);
+            let result = estimator
+                .estimate_op_gas(op, StateOverride::default())
+                .await;
+            if supplied.is_some() {
+                assert!(matches!(
+                    result,
+                    Err(GasEstimationError::RevertInCallWithBytes(_))
+                ));
+            } else if required == 60_000 {
+                assert!(result.unwrap_err().to_string().contains("after 3 rounds"));
+            } else {
+                assert_eq!(
+                    result.unwrap().call_gas_limit,
+                    22_138 + CALL_GAS_BUFFER_VALUE
+                );
+            }
         }
     }
 

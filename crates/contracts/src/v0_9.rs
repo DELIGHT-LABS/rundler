@@ -28,15 +28,6 @@ static __ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE: [u8; 24027] = {
 pub static ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE: Bytes =
     Bytes::from_static(&__ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE);
 
-/// Maroo B-1 prefund with simulation-only execution.
-pub static MAROO_ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE: Bytes = {
-    const HEX: &[u8] = include_bytes!(
-        "../contracts/out/v0_9/MarooEntryPointSimulations.sol/MarooEntryPointSimulations_deployedBytecode.txt"
-    );
-    // Forge emits 0x-prefixed hex.
-    static CODE: [u8; (HEX.len() - 2) / 2] = match const_hex::const_decode_to_array(HEX) {
-        Ok(code) => code,
-        Err(_) => panic!("Failed to decode Maroo simulation bytecode"),
-    };
-    Bytes::from_static(&CODE)
-};
+/// Maroo simulation runtime verified against the kernel allowlist at build time.
+pub static MAROO_ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE: Bytes =
+    Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), "/maroo_v0_9")));

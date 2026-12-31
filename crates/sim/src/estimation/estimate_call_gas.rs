@@ -14,7 +14,7 @@
 use std::{future::Future, pin::Pin};
 
 use alloy_primitives::{Address, B256, Bytes};
-use alloy_sol_types::{Revert, SolError};
+use alloy_sol_types::SolError;
 use anyhow::Context;
 use async_trait::async_trait;
 use rundler_contracts::common::EstimationTypes;
@@ -152,13 +152,7 @@ where
                 );
                 Ok(estimate)
             }
-            BinarySearchResult::Revert(revert_data) => {
-                if let Ok(revert) = Revert::abi_decode(&revert_data) {
-                    Err(GasEstimationError::RevertInCallWithMessage(revert.reason))
-                } else {
-                    Err(GasEstimationError::RevertInCallWithBytes(revert_data))
-                }
-            }
+            BinarySearchResult::Revert(data) => Err(GasEstimationError::call_revert(data)),
         }
     }
 
@@ -196,12 +190,7 @@ where
         if result.success {
             Ok(())
         } else {
-            let error = if let Ok(revert) = Revert::abi_decode(&result.revertData) {
-                GasEstimationError::RevertInCallWithMessage(revert.reason)
-            } else {
-                GasEstimationError::RevertInCallWithBytes(result.revertData)
-            };
-            Err(error)
+            Err(GasEstimationError::call_revert(result.revertData))
         }
     }
 }

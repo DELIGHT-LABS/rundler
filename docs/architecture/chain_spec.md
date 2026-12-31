@@ -44,7 +44,8 @@ Set `maroo_pcl_enabled = true` (or `CHAIN_MAROO_PCL_ENABLED=true`)
 to enable Maroo PCL gas and prefund rules for EntryPoint v0.6, v0.8
 and v0.9. The default is false. See the [Maroo testnet spec](../../bin/rundler/chain_specs/maroo_testnet.toml).
 
-Use the same chain spec for RPC, pool and builder.
+Use the same chain spec for RPC, pool and builder. The RPC service requires
+a [Maroo node with PCL simulation support](rpc.md#maroo-pcl).
 Leave `entryPoints[].builders[].proxy` unset because PCL requires
 transactions to target the EntryPoint directly.
 
