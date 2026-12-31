@@ -604,13 +604,7 @@ fn add_proxy_to_overrides(
             ..Default::default()
         },
     );
-    state_override.insert(
-        entry_point,
-        AccountOverride {
-            code: Some(simulations_bytecode),
-            ..Default::default()
-        },
-    );
+    state_override.entry(entry_point).or_default().code = Some(simulations_bytecode);
 }
 
 fn decode_validation_revert<EP: SimulationProvider>(revert_data: &Bytes) -> GasEstimationError {

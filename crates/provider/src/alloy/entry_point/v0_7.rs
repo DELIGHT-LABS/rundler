@@ -621,10 +621,9 @@ fn add_simulations_override(
     // replaced with a proxy and the simulations bytecode is elsewhere.
     state_override
         .entry(addr)
-        .or_insert_with(|| AccountOverride {
-            code: Some(simulations_bytecode),
-            ..Default::default()
-        });
+        .or_default()
+        .code
+        .get_or_insert(simulations_bytecode);
 }
 
 fn get_handle_ops_call<AP: AlloyProvider>(
@@ -921,6 +920,19 @@ mod tests {
     use rundler_types::EntryPointAbiVersion;
 
     use super::*;
+
+    #[test]
+    fn simulations_override_preserves_existing_state_and_proxy_code() {
+        let mut state = StateOverride::default();
+        let ep = Address::repeat_byte(1);
+        state.entry(ep).or_default().balance = Some(U256::ONE);
+        let code = Bytes::from_static(&[1]);
+        add_simulations_override(code.clone(), &mut state, ep);
+        assert_eq!(state[&ep].balance, Some(U256::ONE));
+        assert_eq!(state[&ep].code, Some(code.clone()));
+        add_simulations_override(Bytes::from_static(&[2]), &mut state, ep);
+        assert_eq!(state[&ep].code, Some(code));
+    }
 
     #[test]
     fn maroo_simulation_bytecode_is_version_and_chain_specific() {
