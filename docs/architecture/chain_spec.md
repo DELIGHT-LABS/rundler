@@ -48,7 +48,3 @@ Use the same chain spec for RPC, pool and builder. The RPC service requires
 a [Maroo node with PCL simulation support](rpc.md#maroo-pcl).
 Leave `entryPoints[].builders[].proxy` unset because PCL requires
 transactions to target the EntryPoint directly.
-
-On v0.6, the pool skips the execution gas efficiency check for
-non-empty `callData` due to PCL authorization restrictions.
-Consider limiting `callGasLimit` or request rates at the RPC gateway.

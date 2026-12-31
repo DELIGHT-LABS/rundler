@@ -208,17 +208,6 @@ where
     ) -> MempoolResult<()> {
         // Check call gas limit efficiency only if needed
         if self.config.execution_gas_limit_efficiency_reject_threshold > 0.0 {
-            // v0.6 uses the deployed simulateHandleOp here. Maroo only authorizes
-            // PCL under handleOps, so this optional measurement would include a
-            // failed wrapper instead of the sender's execution. Validation and the
-            // builder's full handleOps check still run.
-            if matches!(op, UserOperationVariant::V0_6(_))
-                && self.config.chain_spec.maroo_pcl_enabled
-                && !op.call_data().is_empty()
-            {
-                return Ok(());
-            }
-
             // Node clients set base_fee to 0 during eth_call.
             // Geth: https://github.com/ethereum/go-ethereum/blob/a5fe7353cff959d6fcfcdd9593de19056edb9bdb/internal/ethapi/api.go#L1202
             // Reth: https://github.com/paradigmxyz/reth/blob/4d3b35dbd24c3a5c6b1a4f7bd86b1451e8efafcc/crates/rpc/rpc-eth-api/src/helpers/call.rs#L1098
@@ -2103,45 +2092,6 @@ mod tests {
                 assert_eq!(actual, actual_eff);
             }
             _ => panic!("Expected VerificationGasLimitEfficiencyTooLow error"),
-        }
-    }
-
-    #[tokio::test]
-    async fn maroo_v06_skips_unauthorized_execution_measurement() {
-        for (enabled, call_data, calls) in [
-            (true, Bytes::from_static(&[1]), 0usize),
-            (true, Bytes::new(), 1),
-            (false, Bytes::from_static(&[1]), 1),
-        ] {
-            let mut config = default_config();
-            config.chain_spec.maroo_pcl_enabled = enabled;
-            config.execution_gas_limit_efficiency_reject_threshold = 0.25;
-            let op = UserOperationBuilder::new(
-                &config.chain_spec,
-                UserOperationRequiredFields {
-                    call_data,
-                    call_gas_limit: 50_000,
-                    max_fee_per_gas: 1,
-                    max_priority_fee_per_gas: 1,
-                    ..Default::default()
-                },
-            )
-            .build();
-            let mut ep = MockEntryPointV0_6::new();
-            ep.expect_simulate_handle_op()
-                .times(calls)
-                .returning(|_, _, _, _, _| {
-                    Ok(Ok(ExecutionResult {
-                        pre_op_gas: 50_000,
-                        paid: uint!(100_000_U256),
-                        ..Default::default()
-                    }))
-                });
-            let pool =
-                create_pool_with_entry_point_config(config, vec![], ep, MempoolConfig::default());
-            pool.check_execution_gas_limit_efficiency(op.into(), B256::ZERO)
-                .await
-                .unwrap();
         }
     }
 
