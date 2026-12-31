@@ -72,7 +72,7 @@ See [chain spec](./architecture/chain_spec.md) for a detailed description of cha
   - env: _CALL_GAS_ALLOWED_ERROR_PCT_
 - `--max_gas_estimation_gas`: The gas limit to use during the call to the gas estimation binary search helper functions. (default: 550M)
   - env: _MAX_GAS_ESTIMATION_GAS_
-- `--max_gas_estimation_rounds`: The maximum amount of remote RPC calls to make during gas estimation while attempting to converge to the error percentage. (default: 3)
+- `--max_gas_estimation_rounds`: Maximum RPC calls per gas search (default 3, or 16 with Maroo PCL). Each Maroo call gas guess needs a separate trace. The final verification trace is outside this budget.
   - env: _MAX_GAS_ESTIMATION_ROUNDS_
 - `--aws_region`: AWS region. (default: `us-east-1`).
   - env: _AWS_REGION_

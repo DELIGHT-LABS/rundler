@@ -17,16 +17,13 @@ use rundler_types::{
     authorization::Eip7702Auth,
     chain::ChainSpec,
     v0_7::{
-        EIP7702_FACTORY_MARKER, UserOperation, UserOperationBuilder, UserOperationOptionalGas,
-        UserOperationRequiredFields,
+        self, EIP7702_FACTORY_MARKER, UserOperation, UserOperationBuilder,
+        UserOperationOptionalGas, UserOperationRequiredFields,
     },
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    eth::EthRpcError,
-    utils::{FromRpcType, TryFromRpcType},
-};
+use crate::{eth::EthRpcError, utils::TryFromRpcType};
 
 /// User operation definition for RPC inputs
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -167,17 +164,12 @@ impl TryFromRpcType<RpcUserOperation> for UserOperation {
             builder = builder.aggregator(aggregator);
         }
         if let Some(paymaster_signature) = def.paymaster_signature {
-            if ep_version < EntryPointVersion::V0_9 {
-                return Err(EthRpcError::InvalidParams(format!(
-                    "Paymaster signature is only supported for entry point v0.9+ (got: {:?})",
-                    ep_version
-                )));
-            }
-
             builder = builder.paymaster_signature(paymaster_signature);
         }
 
-        Ok(builder.build())
+        builder
+            .try_build()
+            .map_err(|msg| EthRpcError::InvalidParams(msg.into()))
     }
 }
 
@@ -204,13 +196,22 @@ pub(crate) struct RpcUserOperationOptionalGas {
     paymaster_signature: Option<Bytes>,
 }
 
-impl FromRpcType<RpcUserOperationOptionalGas> for UserOperationOptionalGas {
-    fn from_rpc_type(
+impl TryFromRpcType<RpcUserOperationOptionalGas> for UserOperationOptionalGas {
+    fn try_from_rpc_type(
         def: RpcUserOperationOptionalGas,
         _chain_spec: &ChainSpec,
         ep_version: EntryPointVersion,
-    ) -> Self {
-        UserOperationOptionalGas {
+    ) -> Result<Self, EthRpcError> {
+        if let Some(signature) = &def.paymaster_signature {
+            v0_7::validate_paymaster_signature(
+                ep_version,
+                def.paymaster,
+                def.paymaster_data.as_ref().map_or(&[], |d| d.as_ref()),
+                signature,
+            )
+            .map_err(|msg| EthRpcError::InvalidParams(msg.into()))?;
+        }
+        Ok(UserOperationOptionalGas {
             sender: def.sender,
             nonce: def.nonce,
             call_data: def.call_data,
@@ -230,7 +231,7 @@ impl FromRpcType<RpcUserOperationOptionalGas> for UserOperationOptionalGas {
             aggregator: def.aggregator,
             paymaster_signature: def.paymaster_signature,
             entry_point_version: ep_version,
-        }
+        })
     }
 }
 

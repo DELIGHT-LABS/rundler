@@ -14,7 +14,7 @@
 use std::{future::Future, pin::Pin};
 
 use alloy_primitives::{Address, B256, Bytes};
-use alloy_sol_types::{Revert, SolError};
+use alloy_sol_types::SolError;
 use anyhow::Context;
 use async_trait::async_trait;
 use rundler_contracts::common::EstimationTypes;
@@ -78,7 +78,7 @@ pub trait CallGasEstimatorSpecialization: Send + Sync {
 
     /// Returns the input user operation, modified to have limits but zero for the call gas limits.
     /// The intent is that the modified operation should run its validation but do nothing during execution
-    fn get_op_with_no_call_gas(&self, op: Self::UO) -> Self::UO;
+    fn get_op_with_no_call_gas(&self, op: Self::UO) -> Result<Self::UO, GasEstimationError>;
 
     /// Returns the calldata for the `estimateCallGas` function of the proxy
     fn get_estimate_call_gas_calldata(
@@ -112,7 +112,7 @@ where
         self.specialization
             .add_proxy_to_overrides(*self.entry_point.address(), &mut state_override);
 
-        let callless_op = self.specialization.get_op_with_no_call_gas(op.clone());
+        let callless_op = self.specialization.get_op_with_no_call_gas(op.clone())?;
 
         if let Some(authorization_tuple) = op.authorization_tuple() {
             let eip7702_auth_address = authorization_tuple.address;
@@ -152,13 +152,7 @@ where
                 );
                 Ok(estimate)
             }
-            BinarySearchResult::Revert(revert_data) => {
-                if let Ok(revert) = Revert::abi_decode(&revert_data) {
-                    Err(GasEstimationError::RevertInCallWithMessage(revert.reason))
-                } else {
-                    Err(GasEstimationError::RevertInCallWithBytes(revert_data))
-                }
-            }
+            BinarySearchResult::Revert(data) => Err(GasEstimationError::call_revert(data)),
         }
     }
 
@@ -173,7 +167,7 @@ where
             .add_proxy_to_overrides(*self.entry_point.address(), &mut state_override);
 
         let call_gas_limit = op.call_gas_limit();
-        let callless_op = self.specialization.get_op_with_no_call_gas(op);
+        let callless_op = self.specialization.get_op_with_no_call_gas(op)?;
         let target_call_data = self
             .specialization
             .get_test_call_gas_calldata(callless_op.clone(), call_gas_limit);
@@ -196,12 +190,7 @@ where
         if result.success {
             Ok(())
         } else {
-            let error = if let Ok(revert) = Revert::abi_decode(&result.revertData) {
-                GasEstimationError::RevertInCallWithMessage(revert.reason)
-            } else {
-                GasEstimationError::RevertInCallWithBytes(result.revertData)
-            };
-            Err(error)
+            Err(GasEstimationError::call_revert(result.revertData))
         }
     }
 }

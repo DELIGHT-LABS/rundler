@@ -19,11 +19,17 @@ clean: ## Clean the project.
 
 ## Run all tests.
 .PHONY: test
-test: test-unit test-spec-integrated test-spec-modular
+test: test-unit test-solidity test-spec-integrated test-spec-modular
 
 .PHONY: test-unit
 test-unit: ## Run unit tests.
 	cargo nextest run $(UNIT_TEST_ARGS)
+
+.PHONY: test-solidity
+test-solidity: ## Run EntryPoint helper and simulation tests.
+	@set -e; for version in v0_6 v0_7 v0_8 v0_9; do \
+		forge test --root "crates/contracts/contracts/$$version" --match-path 'test/*.t.sol'; \
+	done
 
 .PHONY: test-spec-integrated
 test-spec-integrated: ## Run spec tests in integrated mode

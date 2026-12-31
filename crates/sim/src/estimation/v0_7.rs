@@ -42,6 +42,7 @@ use tracing::instrument;
 use super::{
     GasEstimationError, Metrics, Settings,
     estimate_verification_gas::{EstimateGasArgs, VerificationGasEstimatorSpecialization},
+    maroo::Simulation as MarooSimulation,
 };
 use crate::{
     CallGasEstimator, CallGasEstimatorImpl, CallGasEstimatorSpecialization, MIN_CALL_GAS_LIMIT,
@@ -98,11 +99,6 @@ where
             })
             .transpose()?;
 
-        let (block_hash, _) = provider
-            .get_latest_block_hash_and_number()
-            .await
-            .map_err(anyhow::Error::from)?;
-
         let mut full_op = op
             .clone()
             .into_user_operation_builder(
@@ -112,7 +108,8 @@ where
                 settings.max_paymaster_verification_gas,
             )
             .pre_verification_gas(0)
-            .build();
+            .try_build()
+            .map_err(GasEstimationError::InvalidPaymasterSignature)?;
         if let Some(agg) = agg {
             full_op = full_op.transform_for_aggregator(
                 &self.chain_spec,
@@ -122,7 +119,14 @@ where
             );
         }
 
-        let random_op = op.random_fill(&self.chain_spec);
+        let random_op = op
+            .random_fill(&self.chain_spec)
+            .map_err(GasEstimationError::InvalidPaymasterSignature)?;
+        let (block_hash, _) = provider
+            .get_latest_block_hash_and_number()
+            .await
+            .map_err(anyhow::Error::from)?;
+
         let da_gas_future = gas::estimate_da_gas_with_fees(
             &self.chain_spec,
             &self.entry_point,
@@ -143,8 +147,22 @@ where
             block_hash,
             state_override.clone(),
         );
-        let call_gas_future =
-            self.estimate_call_gas(&op, full_op.clone(), block_hash, state_override);
+        let maroo = MarooSimulation::for_op(
+            &self.provider,
+            block_hash,
+            self.settings,
+            &self.chain_spec,
+            &self.entry_point,
+            &full_op,
+            &state_override,
+        );
+        let call_gas_future = self.estimate_call_gas(
+            &op,
+            full_op.clone(),
+            block_hash,
+            state_override,
+            maroo.as_ref(),
+        );
 
         // Not try_join! because then the output is nondeterministic if multiple calls fail.
         let (
@@ -164,29 +182,32 @@ where
         let paymaster_verification_gas_limit = paymaster_verification_gas_limit_result?;
         let call_gas_limit = call_gas_limit_result?;
 
-        // Calculate the final PVG now that we have all gas limits
-        let pre_verification_gas = if op.pre_verification_gas.is_some_and(|pvg| pvg != 0) {
-            op.pre_verification_gas.unwrap()
+        let (pre_verification_gas, calldata_floor) = if let Some(pvg) =
+            op.pre_verification_gas.filter(|&pvg| pvg != 0)
+        {
+            (pvg, None)
         } else {
             // TODO(bundle): assuming a bundle size of 1
             let bundle_size = 1;
-            let base_op = op.max_fill(&self.chain_spec);
-            if self.chain_spec.charge_gas_limit_via_pvg {
-                let op_with_limits = UserOperationBuilder::from_uo(base_op, &self.chain_spec)
+            let base_op = op
+                .max_fill(&self.chain_spec)
+                .map_err(GasEstimationError::InvalidPaymasterSignature)?;
+            // Use the fully filled calldata before substituting the estimated limits.
+            let floor = base_op.calldata_floor_gas_limit();
+            let pvg_op = if self.chain_spec.charge_gas_limit_via_pvg {
+                UserOperationBuilder::from_uo(base_op, &self.chain_spec)
                     .verification_gas_limit(verification_gas_limit)
                     .paymaster_verification_gas_limit(paymaster_verification_gas_limit)
                     .call_gas_limit(call_gas_limit)
                     .paymaster_post_op_gas_limit(op.paymaster_post_op_gas_limit.unwrap_or(0))
-                    .build();
-                op_with_limits.required_pre_verification_gas(
-                    &self.chain_spec,
-                    bundle_size,
-                    da_gas,
-                    None,
-                )
+                    .try_build()
+                    .map_err(GasEstimationError::InvalidPaymasterSignature)?
             } else {
-                base_op.required_pre_verification_gas(&self.chain_spec, bundle_size, da_gas, None)
-            }
+                base_op
+            };
+            let pvg =
+                pvg_op.required_pre_verification_gas(&self.chain_spec, bundle_size, da_gas, None);
+            (pvg, Some(floor))
         };
 
         // check the total gas limit
@@ -195,7 +216,8 @@ where
             .call_gas_limit(call_gas_limit)
             .verification_gas_limit(verification_gas_limit)
             .paymaster_verification_gas_limit(paymaster_verification_gas_limit)
-            .build();
+            .try_build()
+            .map_err(GasEstimationError::InvalidPaymasterSignature)?;
 
         // require that this can fit in a bundle of size 1
         let gas_limit = op_with_gas.bundle_computation_gas_limit(&self.chain_spec, Some(1));
@@ -211,19 +233,30 @@ where
             ));
         }
 
-        // if pvg was originally provided, use it, otherwise calculate it using the gas limits from above
-        let pre_verification_gas = if op.pre_verification_gas.is_some_and(|pvg| pvg != 0) {
-            pre_verification_gas
-        } else {
+        let pre_verification_gas = if let Some(floor) = calldata_floor {
             rundler_types::increase_required_pvg_with_calldata_floor_gas(
                 &op_with_gas,
                 pre_verification_gas - da_gas,
                 da_gas,
-                op.max_fill(&self.chain_spec).calldata_floor_gas_limit(),
+                floor,
                 self.settings
                     .verification_gas_limit_efficiency_reject_threshold,
             )
+        } else {
+            pre_verification_gas
         };
+
+        if let Some(maroo) = maroo {
+            let final_op = if op_with_gas.pre_verification_gas() == pre_verification_gas {
+                op_with_gas
+            } else {
+                UserOperationBuilder::from_uo(op_with_gas, &self.chain_spec)
+                    .pre_verification_gas(pre_verification_gas)
+                    .try_build()
+                    .map_err(GasEstimationError::InvalidPaymasterSignature)?
+            };
+            maroo.verify::<E>(final_op.into()).await?;
+        }
 
         Ok(GasEstimate {
             pre_verification_gas,
@@ -443,8 +476,14 @@ where
         full_op: UserOperation,
         block_hash: B256,
         state_override: StateOverride,
+        maroo: Option<&MarooSimulation<'_, P>>,
     ) -> Result<u128, GasEstimationError> {
         let _timer = CustomTimerGuard::new(self.metrics.cgl_estimate_ms.clone());
+        if let Some(maroo) = maroo {
+            return maroo
+                .estimate::<E>(full_op.into(), optional_op.call_gas_limit)
+                .await;
+        }
         // if set and non-zero, don't estimate
         if let Some(cl) = optional_op.call_gas_limit
             && cl != 0
@@ -508,14 +547,15 @@ impl CallGasEstimatorSpecialization for CallGasEstimatorSpecializationV07 {
         );
     }
 
-    fn get_op_with_no_call_gas(&self, op: Self::UO) -> Self::UO {
+    fn get_op_with_no_call_gas(&self, op: Self::UO) -> Result<Self::UO, GasEstimationError> {
         // Don't clear the paymaster as verification may check that the paymaster is
         // some expected address. The modified entry point simulations will skip running
         // postOp, so the paymaster will not be called beyond its validation function.
         UserOperationBuilder::from_uo(op, &self.chain_spec)
             .call_gas_limit(0)
             .max_fee_per_gas(0)
-            .build()
+            .try_build()
+            .map_err(GasEstimationError::InvalidPaymasterSignature)
     }
 
     fn get_estimate_call_gas_calldata(
@@ -570,8 +610,11 @@ fn construct_verification_args(
     op: UserOperation,
     args: &EstimateGasArgs,
 ) -> ContractEstimateGasArgs {
+    let overhead = op.maroo_prefund_overhead();
     ContractEstimateGasArgs {
         entryPointSimulations: entry_point,
+        prefundOverhead: U256::from(overhead.unwrap_or_default()),
+        marooPcl: overhead.is_some(),
         userOp: op.pack(),
         minGas: U256::from(args.min_gas),
         maxGas: U256::from(args.max_gas),
@@ -594,13 +637,7 @@ fn add_proxy_to_overrides(
             ..Default::default()
         },
     );
-    state_override.insert(
-        entry_point,
-        AccountOverride {
-            code: Some(simulations_bytecode),
-            ..Default::default()
-        },
-    );
+    state_override.entry(entry_point).or_default().code = Some(simulations_bytecode);
 }
 
 fn decode_validation_revert<EP: SimulationProvider>(revert_data: &Bytes) -> GasEstimationError {
@@ -762,7 +799,13 @@ mod tests {
         entry: MockEntryPointV0_7,
         provider: MockEvmProvider,
     ) -> (GasEstimatorWithMocks, Settings) {
-        let settings = Settings {
+        let settings = test_settings();
+        let estimator = create_custom_estimator(ChainSpec::default(), provider, entry, settings);
+        (estimator, settings)
+    }
+
+    fn test_settings() -> Settings {
+        Settings {
             max_verification_gas: TEST_MAX_GAS_LIMITS,
             max_bundle_execution_gas: TEST_MAX_GAS_LIMITS,
             max_gas_estimation_gas: TEST_MAX_GAS_LIMITS.try_into().unwrap(),
@@ -773,9 +816,7 @@ mod tests {
             verification_gas_allowed_error_pct: 15,
             call_gas_allowed_error_pct: 15,
             max_gas_estimation_rounds: 3,
-        };
-        let estimator = create_custom_estimator(ChainSpec::default(), provider, entry, settings);
-        (estimator, settings)
+        }
     }
 
     fn demo_user_op_optional_gas(pvg: Option<u128>) -> UserOperationOptionalGas {
@@ -802,6 +843,231 @@ mod tests {
             paymaster_signature: None,
 
             entry_point_version: EntryPointVersion::V0_7,
+        }
+    }
+
+    #[tokio::test]
+    async fn maroo_probe_budget_and_final_verification() {
+        use alloy_primitives::bytes;
+        use rundler_contracts::v0_7::IEntryPointSimulations::simulateHandleOpCall;
+        use rundler_provider::GethTrace;
+
+        use crate::estimation::{CALL_GAS_BUFFER_VALUE, maroo};
+
+        for (supplied, required, rounds, calls) in [
+            (None, 20_000, 2, 3),         // measure, confirm, verify outside the budget
+            (None, 60_000, 3, 3),         // fails before convergence
+            (Some(10_000), 20_000, 0, 1), // only the final check
+        ] {
+            let chain = ChainSpec {
+                maroo_pcl_enabled: true,
+                ..Default::default()
+            };
+            let (entry, mut provider) = create_base_config();
+            provider
+                .expect_get_latest_block_hash_and_number()
+                .returning(|| Ok((B256::ZERO, 0)));
+            let mut op = demo_user_op_optional_gas(Some(45_000));
+            op.entry_point_version = EntryPointVersion::V0_9;
+            op.sender = Address::repeat_byte(1);
+            op.call_data = bytes!("01");
+            op.verification_gas_limit = Some(100_000);
+            op.call_gas_limit = supplied;
+            op.max_fee_per_gas = Some(3);
+            let root = maroo::successful_trace(chain.entry_point_address_v0_9, op.sender);
+            let mut count = 0;
+            provider
+                .expect_debug_trace_call()
+                .times(calls)
+                .returning(move |tx, _, _| {
+                    count += 1;
+                    let call = simulateHandleOpCall::abi_decode(tx.input.input().unwrap()).unwrap();
+                    let gas =
+                        u128::from_be_bytes(call.op.accountGasLimits[16..].try_into().unwrap());
+                    let final_check = count == calls && required == 20_000;
+                    assert_eq!(
+                        call.op.preVerificationGas,
+                        U256::from(if final_check { 45_000 } else { 0 })
+                    );
+                    assert_eq!(call.op.gasFees[31], if final_check { 3 } else { 0 });
+                    let mut frame = root.clone();
+                    if gas < required {
+                        frame.calls[0].calls[0].error = Some("out of gas".into());
+                    }
+                    Ok(GethTrace::CallTracer(frame))
+                });
+            let settings = Settings {
+                max_gas_estimation_rounds: rounds,
+                ..test_settings()
+            };
+            let estimator = create_custom_estimator(chain, provider, entry, settings);
+            let result = estimator
+                .estimate_op_gas(op, StateOverride::default())
+                .await;
+            if supplied.is_some() {
+                assert!(matches!(
+                    result,
+                    Err(GasEstimationError::RevertInCallWithBytes(_))
+                ));
+            } else if required == 60_000 {
+                assert!(result.unwrap_err().to_string().contains("after 3 rounds"));
+            } else {
+                assert_eq!(
+                    result.unwrap().call_gas_limit,
+                    22_138 + CALL_GAS_BUFFER_VALUE
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn estimation_rejects_invalid_paymaster_signature() {
+        let (entry, provider) = create_base_config();
+        let (estimator, _) = create_estimator(entry, provider);
+        let mut op = demo_user_op_optional_gas(None);
+        op.entry_point_version = EntryPointVersion::V0_9;
+        op.paymaster = Some(Address::repeat_byte(1));
+        op.paymaster_signature = Some(Bytes::from(vec![1; 65]));
+
+        let err = estimator
+            .estimate_op_gas(op, StateOverride::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GasEstimationError::InvalidPaymasterSignature(_)
+        ));
+    }
+
+    #[test]
+    fn dummy_fill_rejects_invalid_separate_signature_before_replacing_data() {
+        use alloy_primitives::bytes;
+
+        let cs = ChainSpec::default();
+        let mut op = demo_user_op_optional_gas(None);
+        op.entry_point_version = EntryPointVersion::V0_9;
+        let paymaster = Some(Address::repeat_byte(1));
+        let magic = bytes!("22e325a297439656");
+        for (address, data, len) in [
+            (None, magic.clone(), 1),
+            (paymaster, bytes!("cafe"), 1),
+            (paymaster, bytes!("0000000000000000"), 1),
+            (paymaster, magic.clone(), 0),
+            (paymaster, magic, 65_536),
+        ] {
+            op.paymaster = address;
+            op.paymaster_data = data;
+            op.paymaster_signature = Some(vec![1; len].into());
+            assert!(op.max_fill(&cs).is_err());
+            assert!(op.random_fill(&cs).is_err());
+        }
+    }
+
+    #[test]
+    fn paymaster_signature_dummy_fill_covers_submission_pvg() {
+        use alloy_primitives::bytes;
+        let cs = ChainSpec {
+            maroo_pcl_enabled: true,
+            eip7623_enabled: false,
+            ..Default::default()
+        };
+        let mut op = demo_user_op_optional_gas(None);
+        op.entry_point_version = EntryPointVersion::V0_9;
+        op.sender = Address::repeat_byte(1);
+        op.call_data = bytes!("8dd7712f");
+        op.signature = Bytes::from(vec![1; 65]);
+        op.paymaster = Some(Address::repeat_byte(2));
+        op.paymaster_data = bytes!("22e325a297439656");
+        op.paymaster_signature = Some(Bytes::from(vec![0; 65]));
+        op.paymaster_post_op_gas_limit = Some(30_000);
+        op.max_priority_fee_per_gas = Some(1_000_000_000);
+        op.max_fee_per_gas = Some(3_000_000_000);
+        let build = |input: UserOperationOptionalGas| {
+            input
+                .into_user_operation_builder(&cs, 100_000, 100_000, 80_000)
+                .try_build()
+                .unwrap()
+        };
+        let max = op.max_fill(&cs).unwrap();
+        assert_eq!(&max.packed().paymasterAndData[52..117], &[0xff; 65]);
+        assert_ne!(
+            &op.random_fill(&cs).unwrap().packed().paymasterAndData[52..117],
+            &[0; 65]
+        );
+        assert_eq!(
+            &build(op.clone()).packed().paymasterAndData[52..117],
+            &[0; 65]
+        );
+        let estimated = max.required_pre_verification_gas(&cs, 1, 0, None);
+        op.pre_verification_gas = Some(estimated);
+        op.paymaster_signature = Some(Bytes::from(vec![1; 65]));
+        let submitted = build(op);
+        assert!(estimated >= submitted.required_pre_verification_gas(&cs, 1, 0, None));
+    }
+
+    #[test]
+    fn maroo_verification_preserves_packed_signature_and_prefund() {
+        use alloy_primitives::bytes;
+        for version in [
+            EntryPointVersion::V0_7,
+            EntryPointVersion::V0_8,
+            EntryPointVersion::V0_9,
+        ] {
+            let cs = ChainSpec {
+                maroo_pcl_enabled: true,
+                ..Default::default()
+            };
+            let mut input = demo_user_op_optional_gas(None);
+            input.entry_point_version = version;
+            input.call_data = bytes!("8dd7712f");
+            input.paymaster = Some(Address::from([1; 20]));
+            input.paymaster_data = bytes!("22e325a297439656");
+            let pm_size = if version == EntryPointVersion::V0_9 {
+                input.paymaster_signature = Some(Bytes::from(vec![1; 65]));
+                127
+            } else {
+                60
+            };
+            let op = input
+                .clone()
+                .into_user_operation_builder(&cs, 63_000, 80_000, 40_000)
+                .try_build()
+                .unwrap();
+            assert_eq!(
+                input.max_fill(&cs).unwrap().packed().paymasterAndData.len(),
+                pm_size
+            );
+            assert_eq!(
+                input
+                    .random_fill(&cs)
+                    .unwrap()
+                    .packed()
+                    .paymasterAndData
+                    .len(),
+                pm_size
+            );
+            let args = construct_verification_args(
+                Address::ZERO,
+                op,
+                &EstimateGasArgs {
+                    block_hash: B256::ZERO,
+                    min_gas: 0,
+                    max_gas: 100_000,
+                    allowed_error_pct: 10,
+                    is_continuation: false,
+                    constant_fee: U256::from(1_000_000_000_000u64),
+                },
+            );
+            assert_eq!(args.userOp.paymasterAndData.len(), pm_size);
+            let len = 484 + 32 + pm_size.next_multiple_of(32);
+            let quad = (len.div_ceil(32) + 16).pow(2) / 512;
+            let expected = if version == EntryPointVersion::V0_7 {
+                0
+            } else {
+                321_064 + 9 * len + 4 * quad
+            };
+            assert_eq!(args.marooPcl, cs.uses_maroo_pcl(version));
+            assert_eq!(args.prefundOverhead, U256::from(expected));
         }
     }
 
@@ -888,8 +1154,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
-    async fn test_return_provided_limits() {
+    fn estimator_with_successful_call() -> GasEstimatorWithMocks {
         let (mut entry, mut provider) = create_base_config();
 
         provider
@@ -912,8 +1177,40 @@ mod tests {
                 }))
             });
 
-        let (estimator, _) = create_estimator(entry, provider);
+        create_estimator(entry, provider).0
+    }
 
+    #[tokio::test]
+    async fn automatic_pvg_uses_max_filled_calldata_floor() {
+        let mut estimator = estimator_with_successful_call();
+        estimator.chain_spec.eip7623_enabled = true;
+        let mut op = demo_user_op_optional_gas(None);
+        op.call_data = vec![1; 4096].into();
+        op.call_gas_limit = Some(10_000);
+        op.verification_gas_limit = Some(10_000);
+
+        let floor = op
+            .max_fill(&estimator.chain_spec)
+            .unwrap()
+            .calldata_floor_gas_limit();
+        // The floor accounts for 10% of call gas and 50% of verification gas.
+        for (input, expected) in [
+            (None, floor - 6_000),
+            (Some(0), floor - 6_000),
+            (Some(10_000), 10_000),
+        ] {
+            op.pre_verification_gas = input;
+            let estimate = estimator
+                .estimate_op_gas(op.clone(), StateOverride::default())
+                .await
+                .unwrap();
+            assert_eq!(estimate.pre_verification_gas, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_return_provided_limits() {
+        let estimator = estimator_with_successful_call();
         let mut optional_op = demo_user_op_optional_gas(Some(10000));
         optional_op.call_gas_limit = Some(10000);
         optional_op.verification_gas_limit = Some(10000);

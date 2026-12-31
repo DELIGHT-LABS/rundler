@@ -24,12 +24,16 @@ contract VerificationGasEstimationHelper {
         uint256 allowedErrorPct;
         bool isContinuation;
         uint256 constantFee;
+        uint256 prefundOverhead;
+        bool marooPcl;
     }
 
     struct BinarySearchContext {
         IEntryPointSimulations entryPointSimulations;
         PackedUserOperation userOp;
         uint256 constantFee;
+        uint256 prefundOverhead;
+        bool marooPcl;
         bytes4 setGasSelector;
     }
 
@@ -54,6 +58,8 @@ contract VerificationGasEstimationHelper {
             BinarySearchContext({
                 entryPointSimulations: args.entryPointSimulations,
                 userOp: userOp,
+                prefundOverhead: args.prefundOverhead,
+                marooPcl: args.marooPcl,
                 constantFee: args.constantFee,
                 setGasSelector: setGasSelector
             })
@@ -98,14 +104,16 @@ contract VerificationGasEstimationHelper {
         );
 
         if (ctx.setGasSelector == this._setVerificationGas.selector) {
-            _setVerificationGas(ctx.userOp, guess, ctx.constantFee);
+            _setVerificationGas(ctx.userOp, guess);
         } else if (
             ctx.setGasSelector == this._setPaymasterVerificationGas.selector
         ) {
-            _setPaymasterVerificationGas(ctx.userOp, guess, ctx.constantFee);
+            _setPaymasterVerificationGas(ctx.userOp, guess, ctx.marooPcl);
         } else {
             revert("Invalid setGasSelector");
         }
+
+        _setFeesFields(ctx.userOp, ctx.constantFee, ctx.prefundOverhead);
 
         bool success;
         bytes memory revertData;
@@ -124,37 +132,36 @@ contract VerificationGasEstimationHelper {
 
     function _setVerificationGas(
         PackedUserOperation memory userOp,
-        uint256 gas,
-        uint256 constantFee
+        uint256 gas
     ) public pure {
         uint256 gasLimits = uint256(userOp.accountGasLimits);
         gasLimits =
             (gasLimits & 0xffffffffffffffffffffffffffffffff) |
             (gas << 128);
         userOp.accountGasLimits = bytes32(gasLimits);
-
-        _setFeesFields(userOp, constantFee);
     }
 
     function _setPaymasterVerificationGas(
         PackedUserOperation memory userOp,
         uint256 gas,
-        uint256 constantFee
+        bool marooPcl
     ) public pure {
         uint128 value = uint128(gas);
         bytes memory paymasterAndData = userOp.paymasterAndData;
         uint256 offset = UserOperationLib.PAYMASTER_VALIDATION_GAS_OFFSET;
         assembly {
             let ptr := add(add(paymasterAndData, 0x20), offset)
-            mstore(ptr, shl(128, value))
+            // Maroo's prefund includes the postOp limit in the low 128 bits.
+            let postOp := 0
+            if marooPcl { postOp := and(mload(ptr), sub(shl(128, 1), 1)) }
+            mstore(ptr, or(shl(128, value), postOp))
         }
-
-        _setFeesFields(userOp, constantFee);
     }
 
     function _setFeesFields(
         PackedUserOperation memory userOp,
-        uint256 constantFee
+        uint256 constantFee,
+        uint256 prefundOverhead
     ) internal pure {
         if (userOp.paymasterAndData.length == 0 || constantFee == 0) {
             userOp.gasFees = bytes32(uint256(0));
@@ -178,7 +185,8 @@ contract VerificationGasEstimationHelper {
             cgl +
             pvgl +
             ppogl +
-            userOp.preVerificationGas;
+            userOp.preVerificationGas +
+            prefundOverhead;
         uint256 gasFees = constantFee.ceilDiv(totalGasLimit);
 
         userOp.gasFees = bytes32((gasFees << 128) | gasFees);

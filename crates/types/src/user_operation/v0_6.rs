@@ -18,7 +18,7 @@ use rundler_utils::random::{random_bytes, random_bytes_array};
 use serde::{Deserialize, Serialize};
 use strum::IntoEnumIterator;
 
-use super::{UserOperation as UserOperationTrait, UserOperationId, UserOperationVariant};
+use super::{MarooGas, UserOperation as UserOperationTrait, UserOperationId, UserOperationVariant};
 use crate::{
     EntryPointVersion,
     aggregator::AggregatorCosts,
@@ -102,6 +102,8 @@ pub struct UserOperation {
     entry_point: Address,
     /// The chain id
     chain_id: u64,
+    /// Chain-specific gas rules, like the cached calldata costs.
+    maroo_pcl: bool,
 }
 
 /// Unstructured User Operation
@@ -252,13 +254,17 @@ impl UserOperationTrait for UserOperation {
     }
 
     fn max_gas_cost(&self) -> U256 {
-        let mul: u128 = if self.paymaster().is_some() { 3 } else { 1 };
-        U256::from(
-            self.max_fee_per_gas
-                * (self.pre_verification_gas
-                    + self.call_gas_limit
-                    + self.verification_gas_limit * mul),
-        )
+        // The v0.6 contract tests the decoded address, including for a zero-filled field.
+        let sponsored = self
+            .paymaster()
+            .is_some_and(|addr| !self.maroo_pcl || !addr.is_zero());
+        let mul: u128 = if sponsored { 3 } else { 1 };
+        let overhead = self.maroo_prefund_overhead().unwrap_or_default();
+        let required_gas = U256::from(self.pre_verification_gas)
+            + U256::from(self.call_gas_limit)
+            + U256::from(overhead)
+            + U256::from(self.verification_gas_limit) * U256::from(mul);
+        required_gas * U256::from(self.max_fee_per_gas)
     }
 
     fn heap_size(&self) -> usize {
@@ -315,6 +321,11 @@ impl UserOperationTrait for UserOperation {
     }
 
     fn required_pre_execution_buffer(&self) -> u128 {
+        if let Some(gas) = self.maroo_gas() {
+            // v0.6 reserves verificationGasLimit even without a paymaster.
+            return gas.execution_buffer(self.verification_gas_limit);
+        }
+
         self.verification_gas_limit + ENTRY_POINT_INNER_GAS_OVERHEAD
     }
 
@@ -424,6 +435,17 @@ impl From<UserOperation> for ContractUserOperation {
 }
 
 impl UserOperation {
+    /// Fixed B-1 gas for verification estimates. Empty calls still use Maroo
+    /// paymaster rules, so they return `Some(0)`. Standard chains return `None`.
+    pub fn maroo_prefund_overhead(&self) -> Option<u128> {
+        self.maroo_gas().map(|gas| gas.prefund_overhead())
+    }
+
+    fn maroo_gas(&self) -> Option<MarooGas> {
+        self.maroo_pcl
+            .then(|| MarooGas::new(self.call_gas_limit, self.call_data.len()))
+    }
+
     fn get_address_from_field(data: &Bytes) -> Option<Address> {
         if data.len() < 20 {
             None
@@ -901,6 +923,7 @@ impl<'a> UserOperationBuilder<'a> {
             hash: B256::ZERO,
             entry_point: self.chain_spec.entry_point_address_v0_6,
             chain_id: self.chain_spec.id,
+            maroo_pcl: self.chain_spec.uses_maroo_pcl(EntryPointVersion::V0_6),
         };
 
         let cuo = self

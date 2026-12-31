@@ -14,7 +14,7 @@
 use std::{future::Future, pin::Pin};
 
 use alloy_primitives::{Address, Bytes};
-use alloy_sol_types::SolInterface;
+use alloy_sol_types::{Revert, SolError, SolInterface};
 use anyhow::{Context, anyhow};
 use metrics::Histogram;
 use metrics_derive::Metrics;
@@ -29,6 +29,7 @@ use crate::precheck::MIN_CALL_GAS_LIMIT;
 mod estimate_verification_gas;
 pub use estimate_verification_gas::{VerificationGasEstimator, VerificationGasEstimatorImpl};
 mod estimate_call_gas;
+mod maroo;
 pub use estimate_call_gas::{
     CallGasEstimator, CallGasEstimatorImpl, CallGasEstimatorSpecialization,
 };
@@ -68,12 +69,24 @@ pub enum GasEstimationError {
     /// Unsupported signature aggregator
     #[error("unsupported signature aggregator: {0:?}")]
     UnsupportedAggregator(Address),
+    /// Invalid separate paymaster signature or accompanying paymaster fields
+    #[error("{0}")]
+    InvalidPaymasterSignature(&'static str),
     /// Error from provider
     #[error(transparent)]
     ProviderError(#[from] ProviderError),
     /// Other error
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+impl GasEstimationError {
+    fn call_revert(data: Bytes) -> Self {
+        match Revert::abi_decode(&data) {
+            Ok(err) => Self::RevertInCallWithMessage(err.reason),
+            Err(_) => Self::RevertInCallWithBytes(data),
+        }
+    }
 }
 
 /// Gas estimator trait

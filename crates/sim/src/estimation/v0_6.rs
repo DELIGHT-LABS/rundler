@@ -42,6 +42,7 @@ use super::{
     CallGasEstimator, CallGasEstimatorImpl, CallGasEstimatorSpecialization, GasEstimationError,
     Metrics, Settings, VerificationGasEstimator,
     estimate_verification_gas::VerificationGasEstimatorSpecialization,
+    maroo::Simulation as MarooSimulation,
 };
 use crate::{
     GasEstimator as GasEstimatorTrait, VerificationGasEstimatorImpl,
@@ -128,7 +129,22 @@ where
 
         let verification_future =
             self.estimate_verification_gas(&op, &full_op, block_hash, state_override.clone());
-        let call_future = self.estimate_call_gas(&op, full_op.clone(), block_hash, state_override);
+        let maroo = MarooSimulation::for_op(
+            &self.provider,
+            block_hash,
+            self.settings,
+            &self.chain_spec,
+            &self.entry_point,
+            &full_op,
+            &state_override,
+        );
+        let call_future = self.estimate_call_gas(
+            &op,
+            full_op.clone(),
+            block_hash,
+            state_override,
+            maroo.as_ref(),
+        );
 
         // Not try_join! because then the output is nondeterministic if both
         // verification and call estimation fail.
@@ -196,6 +212,17 @@ where
                     .verification_gas_limit_efficiency_reject_threshold,
             )
         };
+
+        if let Some(maroo) = maroo {
+            let final_op = if op_with_gas.pre_verification_gas() == pre_verification_gas {
+                op_with_gas
+            } else {
+                UserOperationBuilder::from_uo(op_with_gas, &self.chain_spec)
+                    .pre_verification_gas(pre_verification_gas)
+                    .build()
+            };
+            maroo.verify::<E>(final_op.into()).await?;
+        }
 
         Ok(GasEstimate {
             pre_verification_gas,
@@ -346,8 +373,14 @@ where
         full_op: UserOperation,
         block_hash: B256,
         state_override: StateOverride,
+        maroo: Option<&MarooSimulation<'_, P>>,
     ) -> Result<u128, GasEstimationError> {
         let _timer = CustomTimerGuard::new(self.metrics.cgl_estimate_ms.clone());
+        if let Some(maroo) = maroo {
+            return maroo
+                .estimate::<E>(full_op.into(), optional_op.call_gas_limit)
+                .await;
+        }
         // if set and non-zero, don't estimate
         if let Some(cl) = optional_op.call_gas_limit
             && cl != 0
@@ -408,12 +441,12 @@ impl CallGasEstimatorSpecialization for CallGasEstimatorSpecializationV06 {
         );
     }
 
-    fn get_op_with_no_call_gas(&self, op: Self::UO) -> Self::UO {
-        UserOperationBuilder::from_uo(op, &self.chain_spec)
+    fn get_op_with_no_call_gas(&self, op: Self::UO) -> Result<Self::UO, GasEstimationError> {
+        Ok(UserOperationBuilder::from_uo(op, &self.chain_spec)
             .clear_paymaster()
             .call_gas_limit(0)
             .max_fee_per_gas(0)
-            .build()
+            .build())
     }
 
     fn get_estimate_call_gas_calldata(
@@ -489,9 +522,12 @@ where
     }
 
     fn get_call(&self, op: Self::UO, args: &EstimateGasArgs) -> Bytes {
+        let overhead = op.maroo_prefund_overhead();
         estimateVerificationGasCall {
             args: ContractEstimateGasArgs {
                 entryPoint: *self.entry_point.address(),
+                prefundOverhead: U256::from(overhead.unwrap_or_default()),
+                marooPcl: overhead.is_some(),
                 userOp: op.into(),
                 minGas: U256::from(args.min_gas),
                 maxGas: U256::from(args.max_gas),
@@ -686,6 +722,46 @@ mod tests {
             },
         )
         .build()
+    }
+
+    #[test]
+    fn maroo_v06_verification_args_keep_empty_call_paymaster_rules() {
+        let (entry_point, _) = create_base_config();
+        let estimator = VerificationGasEstimatorSpecializationV06 { entry_point };
+        for (enabled, call_data, expected) in [
+            (true, Bytes::new(), 0),
+            (true, Bytes::from_static(&[1, 2, 3, 4]), 321_687),
+            (false, Bytes::from_static(&[1, 2, 3, 4]), 0),
+        ] {
+            let cs = ChainSpec {
+                maroo_pcl_enabled: enabled,
+                ..Default::default()
+            };
+            let op = UserOperationBuilder::new(
+                &cs,
+                UserOperationRequiredFields {
+                    call_data,
+                    call_gas_limit: 100_000,
+                    paymaster_and_data: Bytes::from(vec![1; 20]),
+                    ..Default::default()
+                },
+            )
+            .build();
+            let data = estimator.get_call(
+                op,
+                &EstimateGasArgs {
+                    block_hash: B256::ZERO,
+                    min_gas: 0,
+                    max_gas: 100_000,
+                    allowed_error_pct: 10,
+                    is_continuation: false,
+                    constant_fee: U256::from(1_000_000_000_000u64),
+                },
+            );
+            let args = estimateVerificationGasCall::abi_decode(&data).unwrap().args;
+            assert_eq!(args.marooPcl, enabled);
+            assert_eq!(args.prefundOverhead, U256::from(expected));
+        }
     }
 
     #[tokio::test]
@@ -952,7 +1028,13 @@ mod tests {
         let optional_op = demo_user_op_optional_gas(None);
         let user_op = demo_user_op();
         let estimation = estimator
-            .estimate_call_gas(&optional_op, user_op, B256::ZERO, StateOverride::default())
+            .estimate_call_gas(
+                &optional_op,
+                user_op,
+                B256::ZERO,
+                StateOverride::default(),
+                None,
+            )
             .await
             .unwrap();
 

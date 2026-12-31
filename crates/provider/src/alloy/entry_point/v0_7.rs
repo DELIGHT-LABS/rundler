@@ -34,8 +34,14 @@ use rundler_contracts::{
         },
         UserOpsPerAggregator as UserOpsPerAggregatorV0_7, ValidationResult as ValidationResultV0_7,
     },
-    v0_8::ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
-    v0_9::ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
+    v0_8::{
+        ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
+        MAROO_ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
+    },
+    v0_9::{
+        ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
+        MAROO_ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
+    },
 };
 use rundler_types::{
     EntryPointVersion, GasFees, UserOperation as _, UserOpsPerAggregator, ValidationOutput,
@@ -113,7 +119,7 @@ where
     D: Send + Sync,
 {
     fn version(&self) -> EntryPointVersion {
-        EntryPointVersion::V0_7
+        self.ep_version
     }
 
     fn address(&self) -> &Address {
@@ -312,7 +318,8 @@ where
                     self.chain_spec.entry_point_address(self.ep_version),
                     Bytes::new(),
                 )
-                .build(),
+                .try_build()
+                .map_err(anyhow::Error::msg)?,
             );
         }
 
@@ -584,7 +591,13 @@ where
                 unreachable!("v0.7 entry point ABI created with v0.6 entry point version")
             }
             EntryPointVersion::V0_7 => &ENTRY_POINT_SIMULATIONS_V0_7_DEPLOYED_BYTECODE,
+            EntryPointVersion::V0_8 if self.chain_spec.maroo_pcl_enabled => {
+                &MAROO_ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE
+            }
             EntryPointVersion::V0_8 => &ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
+            EntryPointVersion::V0_9 if self.chain_spec.maroo_pcl_enabled => {
+                &MAROO_ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE
+            }
             EntryPointVersion::V0_9 => &ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
         }
     }
@@ -608,10 +621,9 @@ fn add_simulations_override(
     // replaced with a proxy and the simulations bytecode is elsewhere.
     state_override
         .entry(addr)
-        .or_insert_with(|| AccountOverride {
-            code: Some(simulations_bytecode),
-            ..Default::default()
-        });
+        .or_default()
+        .code
+        .get_or_insert(simulations_bytecode);
 }
 
 fn get_handle_ops_call<AP: AlloyProvider>(
@@ -723,7 +735,7 @@ pub fn decode_ops_from_calldata(
 
                     UserOperationBuilder::from_packed(op, chain_spec, ep_version, maybe_auth)
                         .ok()
-                        .map(|uo| uo.build())
+                        .and_then(|uo| uo.try_build().ok())
                 })
                 .collect();
 
@@ -753,7 +765,7 @@ pub fn decode_ops_from_calldata(
                                 op, chain_spec, ep_version, maybe_auth,
                             )
                             .ok()
-                            .map(|uo| uo.build())
+                            .and_then(|uo| uo.try_build().ok())
                         })
                         .collect(),
                     aggregator: ops.aggregator,
@@ -899,5 +911,64 @@ fn add_authorization_tuple(
 ) {
     if let Some(authorization) = authorization {
         authorization_utils::apply_7702_overrides(state_override, sender, authorization.address);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloy_provider::ProviderBuilder;
+    use rundler_types::EntryPointAbiVersion;
+
+    use super::*;
+
+    #[test]
+    fn simulations_override_preserves_existing_state_and_proxy_code() {
+        let mut state = StateOverride::default();
+        let ep = Address::repeat_byte(1);
+        state.entry(ep).or_default().balance = Some(U256::ONE);
+        let code = Bytes::from_static(&[1]);
+        add_simulations_override(code.clone(), &mut state, ep);
+        assert_eq!(state[&ep].balance, Some(U256::ONE));
+        assert_eq!(state[&ep].code, Some(code.clone()));
+        add_simulations_override(Bytes::from_static(&[2]), &mut state, ep);
+        assert_eq!(state[&ep].code, Some(code));
+    }
+
+    #[test]
+    fn maroo_simulation_bytecode_is_version_and_chain_specific() {
+        let provider = ProviderBuilder::new()
+            .network::<AnyNetwork>()
+            .connect_http("http://127.0.0.1:8545".parse().unwrap());
+        for (version, standard, maroo) in [
+            (
+                EntryPointVersion::V0_7,
+                &ENTRY_POINT_SIMULATIONS_V0_7_DEPLOYED_BYTECODE,
+                &ENTRY_POINT_SIMULATIONS_V0_7_DEPLOYED_BYTECODE,
+            ),
+            (
+                EntryPointVersion::V0_8,
+                &ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
+                &MAROO_ENTRY_POINT_SIMULATIONS_V0_8_DEPLOYED_BYTECODE,
+            ),
+            (
+                EntryPointVersion::V0_9,
+                &ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
+                &MAROO_ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE,
+            ),
+        ] {
+            for enabled in [false, true] {
+                let spec = ChainSpec {
+                    maroo_pcl_enabled: enabled,
+                    ..Default::default()
+                };
+                let ep = EntryPointProvider::new(spec, version, 0, 0, 0, 0, provider.clone(), ());
+                assert_eq!(ep.version(), version);
+                assert_eq!(ep.version().abi_version(), EntryPointAbiVersion::V0_7);
+                assert_eq!(
+                    ep.get_simulations_bytecode(),
+                    if enabled { maroo } else { standard }
+                );
+            }
+        }
     }
 }

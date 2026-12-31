@@ -158,6 +158,49 @@ where
         self.ep_specific_metrics.removed_entities.increment(1);
     }
 
+    async fn prepare_for_validation(
+        &self,
+        mut op: UserOperationVariant,
+    ) -> MempoolResult<UserOperationVariant> {
+        // Keep the inexpensive balance check first unless aggregation can
+        // change B-1 prefund through the padded executeUserOp signature.
+        let defer_cost = op.aggregator().is_some()
+            && matches!(&op, UserOperationVariant::V0_7(packed) if packed.prefund_depends_on_signature());
+        if !defer_cost {
+            self.paymaster.check_operation_cost(&op).await?;
+        }
+
+        // If using an aggregator, transform with calculated signature
+        if let Some(aggregator) = op.aggregator() {
+            let Some(agg) = self.config.chain_spec.get_signature_aggregator(&aggregator) else {
+                return Err(MempoolError::AggregatorError(format!(
+                    "Unsupported aggregator {aggregator:?}"
+                )));
+            };
+
+            let signature = match agg.validate_user_op_signature(&op).await {
+                Ok(sig) => sig,
+                Err(e) => {
+                    return Err(MempoolError::AggregatorError(format!(
+                        "Error validating signature: {e:?}"
+                    )));
+                }
+            };
+
+            op = op.transform_for_aggregator(
+                &self.config.chain_spec,
+                aggregator,
+                agg.costs().clone(),
+                signature,
+            );
+        }
+
+        if defer_cost {
+            self.paymaster.check_operation_cost(&op).await?;
+        }
+        Ok(op)
+    }
+
     async fn check_execution_gas_limit_efficiency(
         &self,
         op: UserOperationVariant,
@@ -521,7 +564,7 @@ where
     async fn add_operation(
         &self,
         origin: OperationOrigin,
-        mut op: UserOperationVariant,
+        op: UserOperationVariant,
         perms: UserOperationPermissions,
     ) -> MempoolResult<B256> {
         // Initial state checks
@@ -585,39 +628,7 @@ where
             .await
             .map_err(anyhow::Error::from)?;
 
-        // check if paymaster is present and exists in pool
-        // this is optimistic and could potentially lead to
-        // multiple user operations call this before they are
-        // added to the pool and can lead to an overdraft
-        self.paymaster.check_operation_cost(&op).await?;
-
-        // If using an aggregator, transform with calculated signature
-        if let Some(aggregator) = op.aggregator() {
-            let Some(agg) = self.config.chain_spec.get_signature_aggregator(&aggregator) else {
-                return Err(MempoolError::AggregatorError(format!(
-                    "Unsupported aggregator {:?}",
-                    aggregator
-                )));
-            };
-
-            let signature = match agg.validate_user_op_signature(&op).await {
-                Ok(sig) => sig,
-                Err(e) => {
-                    return Err(MempoolError::AggregatorError(format!(
-                        "Error validating signature: {:?}",
-                        e
-                    )));
-                }
-            };
-
-            op = op.transform_for_aggregator(
-                &self.config.chain_spec,
-                aggregator,
-                agg.costs().clone(),
-                signature,
-            );
-        }
-
+        let op = self.prepare_for_validation(op).await?;
         let versioned_op: UP::UO = op.clone().into();
 
         // Prechecks
@@ -2180,6 +2191,62 @@ mod tests {
             .unwrap();
 
         assert!(matches!(err, MempoolError::AggregatorError(_)));
+    }
+
+    #[tokio::test]
+    async fn maroo_checks_paymaster_after_signature_transform() {
+        use rundler_types::v0_7::{
+            UserOperationBuilder as PackedBuilder, UserOperationRequiredFields as PackedFields,
+        };
+        let mut config = default_config();
+        config.chain_spec.maroo_pcl_enabled = true;
+        let address = Address::from([3; 20]);
+        let mut agg = MockSignatureAggregator::default();
+        agg.expect_costs().return_const(AggregatorCosts::default());
+        agg.expect_validate_user_op_signature()
+            .returning(|_| Ok(Bytes::new()));
+        let mut registry = ContractRegistry::<Arc<dyn SignatureAggregator>>::default();
+        registry.register(address, Arc::new(agg));
+        config
+            .chain_spec
+            .set_signature_aggregators(Arc::new(registry));
+        let op = PackedBuilder::new(
+            &config.chain_spec,
+            EntryPointVersion::V0_8,
+            PackedFields {
+                sender: Address::from([1; 20]),
+                nonce: U256::ZERO,
+                call_data: bytes!("8dd7712f"),
+                signature: Bytes::from(vec![1; 65]),
+                call_gas_limit: 100_000,
+                verification_gas_limit: 100_000,
+                pre_verification_gas: 50_000,
+                max_priority_fee_per_gas: 1,
+                max_fee_per_gas: 3,
+            },
+        )
+        .paymaster(Address::from([2; 20]), 80_000, 30_000, Bytes::new())
+        .aggregator(address)
+        .try_build()
+        .unwrap();
+        let balance = op
+            .clone()
+            .transform_for_aggregator(
+                &config.chain_spec,
+                address,
+                AggregatorCosts::default(),
+                Bytes::new(),
+            )
+            .max_gas_cost();
+        assert!(op.max_gas_cost() > balance);
+        let mut ep = MockEntryPointV0_6::new();
+        ep.expect_balance_of()
+            .once()
+            .returning(move |_, _| Ok(balance));
+        let pool =
+            create_pool_with_entry_point_config(config, vec![], ep, MempoolConfig::default());
+        let checked = pool.prepare_for_validation(op.into()).await.unwrap();
+        assert_eq!(checked.max_gas_cost(), balance);
     }
 
     #[tokio::test]

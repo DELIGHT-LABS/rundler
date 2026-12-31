@@ -14,7 +14,7 @@
 //! Utilities for 7702 authorization tuples
 
 use alloy_primitives::{Address, FixedBytes, fixed_bytes};
-use alloy_rpc_types_eth::state::{AccountOverride, StateOverride};
+use alloy_rpc_types_eth::state::StateOverride;
 
 /// Apply a [7702](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-7702.md)
 /// overrides to `StateOverride`.
@@ -23,13 +23,39 @@ pub fn apply_7702_overrides(
     sender: Address,
     eip7702_auth_address: Address,
 ) {
-    state_override.entry(sender).or_insert({
-        let prefix: FixedBytes<3> = fixed_bytes!("ef0100");
-        let code: FixedBytes<23> = prefix.concat_const(eip7702_auth_address.into());
+    // A balance or storage override must not suppress delegation. Respect
+    // explicit code, including an explicit empty code override.
+    state_override
+        .entry(sender)
+        .or_default()
+        .code
+        .get_or_insert_with(|| {
+            let prefix: FixedBytes<3> = fixed_bytes!("ef0100");
+            let code: FixedBytes<23> = prefix.concat_const(eip7702_auth_address.into());
+            code.into()
+        });
+}
 
-        AccountOverride {
-            code: Some((code).into()),
-            ..Default::default()
-        }
-    });
+#[cfg(test)]
+mod tests {
+    use alloy_primitives::{Bytes, U256};
+
+    use super::*;
+
+    #[test]
+    fn delegation_preserves_balance_and_explicit_code() {
+        let sender = Address::repeat_byte(1);
+        let delegate = Address::repeat_byte(2);
+        let mut state = StateOverride::default();
+        state.entry(sender).or_default().balance = Some(U256::ONE);
+        apply_7702_overrides(&mut state, sender, delegate);
+        assert_eq!(state[&sender].balance, Some(U256::ONE));
+        let code = state[&sender].code.as_ref().unwrap();
+        assert_eq!(&code[..3], &[0xef, 0x01, 0x00]);
+        assert_eq!(&code[3..], delegate.as_slice());
+
+        state.get_mut(&sender).unwrap().code = Some(Bytes::new());
+        apply_7702_overrides(&mut state, sender, delegate);
+        assert_eq!(state[&sender].code, Some(Bytes::new()));
+    }
 }

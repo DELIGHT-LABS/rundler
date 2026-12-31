@@ -175,6 +175,8 @@ sol! {
             uint256 allowedErrorPct;
             bool isContinuation;
             uint256 constantFee;
+            uint256 prefundOverhead;
+            bool marooPcl;
         }
 
         function estimateVerificationGas(EstimateGasArgs calldata args) external;
@@ -218,7 +220,8 @@ static __VERIFICATION_GAS_ESTIMATION_HELPER_V0_6_DEPLOYED_BYTECODE_HEX: &[u8] = 
     "../contracts/out/v0_6/VerificationGasEstimationHelper.sol/VerificationGasEstimationHelper_deployedBytecode.txt"
 );
 
-static __VERIFICATION_GAS_ESTIMATION_HELPER_V0_6_DEPLOYED_BYTECODE: [u8; 4315] = {
+static __VERIFICATION_GAS_ESTIMATION_HELPER_V0_6_DEPLOYED_BYTECODE: [u8;
+    (__VERIFICATION_GAS_ESTIMATION_HELPER_V0_6_DEPLOYED_BYTECODE_HEX.len() - 2) / 2] = {
     match const_hex::const_decode_to_array(
         __VERIFICATION_GAS_ESTIMATION_HELPER_V0_6_DEPLOYED_BYTECODE_HEX,
     ) {

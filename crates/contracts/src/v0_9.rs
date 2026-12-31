@@ -27,3 +27,7 @@ static __ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE: [u8; 24027] = {
 
 pub static ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE: Bytes =
     Bytes::from_static(&__ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE);
+
+/// Maroo simulation runtime verified against the kernel allowlist at build time.
+pub static MAROO_ENTRY_POINT_SIMULATIONS_V0_9_DEPLOYED_BYTECODE: Bytes =
+    Bytes::from_static(include_bytes!(concat!(env!("OUT_DIR"), "/maroo_v0_9")));
